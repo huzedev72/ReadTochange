@@ -207,9 +207,11 @@ async function runTests() {
     assert.strictEqual(unauthRes.status, 401, "Cron should reject requests without secret");
 
     // With valid cron secret -> 200
+    const cronSecret = process.env.CRON_SECRET || "";
+    assert.ok(cronSecret, "CRON_SECRET env var must be set to run this test");
     const authRes = await fetch(`${BASE_URL}/api/cron/reminders`, {
       headers: {
-        authorization: "Bearer readtochange_local_cron_secret_2026",
+        authorization: `Bearer ${cronSecret}`,
       },
     });
     assert.strictEqual(authRes.status, 200, "Cron should accept valid bearer secret");

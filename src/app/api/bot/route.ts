@@ -13,6 +13,13 @@ export async function POST(req: Request) {
 
   try {
     const secretToken = process.env.TELEGRAM_WEBHOOK_SECRET;
+    if (process.env.NODE_ENV === "production" && !secretToken) {
+      return new Response(
+        JSON.stringify({ error: "Webhook secret not configured" }),
+        { status: 500, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     const handleWebhook = secretToken
       ? webhookCallback(bot, "std/http", { secretToken })
       : webhookCallback(bot, "std/http");

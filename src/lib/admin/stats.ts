@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { escapeTelegramMarkdown } from "@/lib/validation";
 
 export interface AdminStats {
   totalUsers: number;
@@ -144,8 +145,10 @@ export function formatAdminStatsTelegram(stats: AdminStats): string {
     msg += `_No feedback received yet. Encourage users with /feedback._\n`;
   } else {
     stats.recentFeedbacks.slice(0, 3).forEach((fb, idx) => {
-      const userTag = fb.username ? `@${fb.username}` : fb.firstName || "Anonymous";
-      msg += `${idx + 1}. *${userTag}*: "${fb.message}"\n`;
+      const rawTag = fb.username ? `@${fb.username}` : fb.firstName || "Anonymous";
+      const userTag = escapeTelegramMarkdown(rawTag);
+      const safeMsg = escapeTelegramMarkdown(fb.message);
+      msg += `${idx + 1}. *${userTag}*: "${safeMsg}"\n`;
     });
   }
 

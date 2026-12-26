@@ -80,16 +80,26 @@ export function validateTelegramInitData(
       .update(dataCheckString)
       .digest("hex");
 
-    const isValid = computedHash.toLowerCase() === hash.toLowerCase();
+    // Constant-time comparison to avoid timing attacks
+    const hashBuffer = Buffer.from(hash.toLowerCase(), "hex");
+    const computedBuffer = Buffer.from(computedHash.toLowerCase(), "hex");
+    const isValid =
+      hashBuffer.length === computedBuffer.length &&
+      crypto.timingSafeEqual(hashBuffer, computedBuffer);
 
     const userRaw = params.get("user");
     const user: TelegramUserData = userRaw ? JSON.parse(userRaw) : { id: "unknown" };
     const authDate = parseInt(params.get("auth_date") || "0", 10);
 
+    // Reject stale initData (replay protection): older than 24 hours
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isFresh = authDate > 0 && nowSec - authDate <= 24 * 60 * 60;
+    const finalValid = isValid && isFresh;
+
     return {
       user,
       authDate,
-      isValid,
+      isValid: finalValid,
     };
   } catch (error) {
     console.error("Error validating Telegram initData:", error);

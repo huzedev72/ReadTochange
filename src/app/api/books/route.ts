@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { validateTelegramInitData } from "@/lib/telegram/auth";
 import { searchBooks } from "@/lib/books/search";
+import { cleanString, parseBoundedInt, sanitizeHttpUrl } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -11,8 +12,10 @@ export async function GET(req: Request) {
     const category = searchParams.get("category");
     const goal = searchParams.get("goal") || category || undefined;
     const query = searchParams.get("query") || undefined;
-    const limit = searchParams.get("limit") ? parseInt(searchParams.get("limit")!, 10) : 10;
-    const offset = searchParams.get("offset") ? parseInt(searchParams.get("offset")!, 10) : undefined;
+    const limitRaw = parseInt(searchParams.get("limit") || "10", 10);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 40) : 10;
+    const offsetRaw = searchParams.get("offset") ? parseInt(searchParams.get("offset")!, 10) : undefined;
+    const offset = offsetRaw !== undefined && Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : undefined;
     const refresh = searchParams.get("refresh") === "true";
     const excludeIdsParam = searchParams.get("excludeIds");
     const excludeIds = excludeIdsParam
@@ -58,16 +61,8 @@ export async function POST(req: Request) {
     }
 
     const body = await req.json();
-    const {
-      title,
-      author,
-      totalPages,
-      currentPage = 0,
-      coverUrl,
-      growthCategory = "Personal Growth",
-      aiHook,
-      whyThisBook,
-    } = body;
+    const title = cleanString(body?.title, 200);
+    const author = cleanString(body?.author, 150);
 
     if (!title || !author) {
       return NextResponse.json(
@@ -75,6 +70,30 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+
+    const totalPages =
+      body?.totalPages !== undefined && body?.totalPages !== null && body?.totalPages !== ""
+        ? parseBoundedInt(body.totalPages, 1, 10000)
+        : 250;
+    if (totalPages === null) {
+      return NextResponse.json(
+        { error: "totalPages must be an integer between 1 and 10000" },
+        { status: 400 }
+      );
+    }
+
+    const rawCurrentPage =
+      body?.currentPage !== undefined && body?.currentPage !== null && body?.currentPage !== ""
+        ? parseBoundedInt(body.currentPage, 0, totalPages)
+        : 0;
+    const currentPage = rawCurrentPage ?? 0;
+
+    const coverUrl = sanitizeHttpUrl(body?.coverUrl);
+    const growthCategory = cleanString(body?.growthCategory, 60) || "Personal Growth";
+    const aiHook = cleanString(body?.aiHook, 280) || `Read ${title} to transform your habits and thinking.`;
+    const whyThisBook =
+      cleanString(body?.whyThisBook, 500) ||
+      "A book chosen by you to fuel your personal growth journey.";
 
     const bookId = `custom-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
@@ -84,11 +103,11 @@ export async function POST(req: Request) {
         id: bookId,
         title,
         author,
-        totalPages: totalPages ? parseInt(String(totalPages), 10) : 250,
-        coverUrl: coverUrl || null,
+        totalPages,
+        coverUrl,
         growthCategory,
-        aiHook: aiHook || `Read ${title} to transform your habits and thinking.`,
-        whyThisBook: whyThisBook || "A book chosen by you to fuel your personal growth journey.",
+        aiHook,
+        whyThisBook,
         mascotTake: "Tracking your own book? Excellent choice. Let's make every single page count.",
         summary: `Tracking ${title} by ${author}.`,
         keyIdeasJson: JSON.stringify([]),
@@ -109,7 +128,7 @@ export async function POST(req: Request) {
         userId: user.id,
         bookId: newBook.id,
         status: "READING",
-        currentPage: Math.max(0, parseInt(String(currentPage), 10) || 0),
+        currentPage,
         startedAt: new Date(),
       },
     });

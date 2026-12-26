@@ -136,7 +136,7 @@ export const BookDetailsSheet: React.FC<BookDetailsSheetProps> = ({
             Start Reading Now →
           </Button>
 
-          {book.previewUrl && (
+          {book.previewUrl && /^https?:\/\//i.test(book.previewUrl) && (
             <a
               href={book.previewUrl}
               target="_blank"

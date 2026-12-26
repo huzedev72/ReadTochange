@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { validateTelegramInitData } from "@/lib/telegram/auth";
 import { evaluateUserStreak } from "@/lib/streak";
+import { isValidTimeZone } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +18,8 @@ export async function GET(req: Request) {
     const telegramId = String(tgUser.id);
     const firstName = tgUser.first_name || "Reader";
     const username = tgUser.username || null;
-    const clientTimezone = req.headers.get("x-timezone");
+    const rawTimezone = req.headers.get("x-timezone");
+    const clientTimezone = isValidTimeZone(rawTimezone) ? rawTimezone.trim() : null;
 
     // 1. Upsert User
     const user = await prisma.user.upsert({
@@ -25,7 +27,7 @@ export async function GET(req: Request) {
       update: {
         firstName: firstName || undefined,
         username: username || undefined,
-        timezone: clientTimezone && typeof clientTimezone === "string" ? clientTimezone : undefined,
+        timezone: clientTimezone ?? undefined,
       },
       create: {
         telegramId,
@@ -33,7 +35,7 @@ export async function GET(req: Request) {
         username,
         dailyTarget: 15,
         reminderTime: "20:30",
-        timezone: clientTimezone && typeof clientTimezone === "string" ? clientTimezone : "UTC",
+        timezone: clientTimezone ?? "UTC",
         streakDays: 0,
       },
       include: {

@@ -1,48 +1,61 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import * as fs from "fs";
-import * as path from "path";
+import { validateTelegramInitData } from "@/lib/telegram/auth";
+import { ALLOWED_FEEDBACK_SOURCES, cleanString, escapeHtml } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
-function getAdminTelegramId(): string {
-  if (process.env.ADMIN_TELEGRAM_ID) return process.env.ADMIN_TELEGRAM_ID.trim();
-  try {
-    const envPath = path.resolve(process.cwd(), ".env");
-    if (fs.existsSync(envPath)) {
-      const match = fs.readFileSync(envPath, "utf-8").match(/ADMIN_TELEGRAM_ID="?([^"\r\n]+)"?/);
-      if (match && match[1]) return match[1].trim();
-    }
-  } catch (e) {}
-  return "1594689197"; // Fallback to Huzeyfa
-}
+const MAX_FEEDBACK_PER_HOUR = 5;
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+function getAdminTelegramId(): string {
+  return process.env.ADMIN_TELEGRAM_ID?.trim() || "";
 }
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
-    const { message, source = "webapp", telegramId, username, firstName } = body;
+    const authHeader = req.headers.get("x-telegram-init-data");
+    const { user: tgUser, isValid } = validateTelegramInitData(authHeader);
 
-    if (!message || typeof message !== "string" || message.trim().length === 0) {
-      return NextResponse.json({ error: "Message is required" }, { status: 400 });
+    if (!isValid) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const cleanMessage = message.trim();
+    const telegramId = String(tgUser.id);
+    const username = tgUser.username ? String(tgUser.username).slice(0, 64) : null;
+    const firstName = tgUser.first_name ? String(tgUser.first_name).slice(0, 64) : null;
 
-    // 1. Persist feedback to database
+    const body = await req.json();
+    const cleanMessage = cleanString(body?.message, 500);
+    if (!cleanMessage) {
+      return NextResponse.json({ error: "Message is required (max 500 characters)" }, { status: 400 });
+    }
+
+    const rawSource = typeof body?.source === "string" ? body.source : "webapp";
+    const source = ALLOWED_FEEDBACK_SOURCES.has(rawSource) ? rawSource : "webapp";
+
+    // Basic per-user rate limiting: max 5 feedback notes per hour
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    const recentCount = await prisma.feedback.count({
+      where: {
+        telegramId,
+        createdAt: { gte: oneHourAgo },
+      },
+    });
+    if (recentCount >= MAX_FEEDBACK_PER_HOUR) {
+      return NextResponse.json(
+        { error: "Too many feedback notes. Please wait a bit before sending another." },
+        { status: 429 }
+      );
+    }
+
+    // 1. Persist feedback to database using verified Telegram identity
     const feedback = await prisma.feedback.create({
       data: {
         message: cleanMessage,
         source,
-        telegramId: telegramId ? String(telegramId) : null,
-        username: username || null,
-        firstName: firstName || null,
+        telegramId,
+        username,
+        firstName,
       },
     });
 
@@ -54,7 +67,7 @@ export async function POST(req: Request) {
         if (bot) {
           const userIdentifier = username
             ? `@${escapeHtml(username)} (${escapeHtml(firstName || "Reader")})`
-            : escapeHtml(firstName || (telegramId ? `User ${telegramId}` : "Anonymous Reader"));
+            : escapeHtml(firstName || `User ${telegramId}`);
 
           const htmlMessage =
             `📬 <b>New User Feedback!</b>\n\n` +
@@ -64,8 +77,7 @@ export async function POST(req: Request) {
 
           try {
             await bot.api.sendMessage(adminId, htmlMessage, { parse_mode: "HTML" });
-          } catch (htmlErr) {
-            // Safe plain-text fallback
+          } catch {
             const plainMessage =
               `📬 New User Feedback!\n\n` +
               `From: ${username ? "@" + username : firstName || "Anonymous"}\n` +
@@ -89,5 +101,3 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Failed to submit feedback" }, { status: 500 });
   }
 }
-
-

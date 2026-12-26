@@ -333,6 +333,7 @@ export const TrackOwnBookModal: React.FC<TrackOwnBookModalProps> = ({
                   value={manualTitle}
                   onChange={(e) => setManualTitle(e.target.value)}
                   placeholder="e.g. Can't Hurt Me or عادات ذرية..."
+                  maxLength={200}
                   className="w-full bg-[#181818] border-2 border-white/15 focus:border-[#FFA83A] rounded-[18px] px-4 py-2.5 text-sm font-poppins text-white placeholder-neutral-500 focus:outline-none"
                 />
               </div>
@@ -346,6 +347,7 @@ export const TrackOwnBookModal: React.FC<TrackOwnBookModalProps> = ({
                   value={manualAuthor}
                   onChange={(e) => setManualAuthor(e.target.value)}
                   placeholder="e.g. David Goggins"
+                  maxLength={150}
                   className="w-full bg-[#181818] border-2 border-white/15 focus:border-[#FFA83A] rounded-[18px] px-4 py-2.5 text-sm font-poppins text-white placeholder-neutral-500 focus:outline-none"
                 />
               </div>

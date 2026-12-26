@@ -3,6 +3,9 @@ import { Resvg } from "@resvg/resvg-js";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
+import { escapeHtml, isSafeStickerCoverUrl } from "@/lib/validation";
+
+const MAX_COVER_BYTES = 5 * 1024 * 1024; // 5 MB
 
 export interface BookStickerOptions {
   bookId: string;
@@ -12,6 +15,7 @@ export interface BookStickerOptions {
 }
 
 export async function generateBookCoverSticker(opts: BookStickerOptions): Promise<Buffer> {
+  const safeBookId = (opts.bookId || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) || "default";
   const cacheDir = path.join(os.tmpdir(), "rtc_stickers");
   try {
     if (!fs.existsSync(cacheDir)) {
@@ -19,7 +23,7 @@ export async function generateBookCoverSticker(opts: BookStickerOptions): Promis
     }
   } catch (e) {}
 
-  const cacheFile = path.join(cacheDir, `${opts.bookId}.webp`);
+  const cacheFile = path.join(cacheDir, `${safeBookId}.webp`);
   try {
     if (fs.existsSync(cacheFile)) {
       return fs.readFileSync(cacheFile);
@@ -31,12 +35,16 @@ export async function generateBookCoverSticker(opts: BookStickerOptions): Promis
 
   let coverImageBuffer: Buffer | null = null;
 
-  if (opts.coverUrl && opts.coverUrl.startsWith("http")) {
+  if (opts.coverUrl && isSafeStickerCoverUrl(opts.coverUrl)) {
     try {
-      const res = await fetch(opts.coverUrl);
-      if (res.ok) {
+      const res = await fetch(opts.coverUrl, {
+        signal: AbortSignal.timeout(4000),
+      });
+      const contentType = res.headers.get("content-type") || "";
+      const contentLength = parseInt(res.headers.get("content-length") || "0", 10);
+      if (res.ok && contentType.startsWith("image/") && contentLength <= MAX_COVER_BYTES) {
         const arrayBuf = await res.arrayBuffer();
-        if (arrayBuf.byteLength > 500) {
+        if (arrayBuf.byteLength > 500 && arrayBuf.byteLength <= MAX_COVER_BYTES) {
           coverImageBuffer = Buffer.from(arrayBuf);
           console.log(`📸 Successfully loaded book cover for ${opts.title} (${coverImageBuffer.length} bytes)`);
         }
@@ -50,8 +58,8 @@ export async function generateBookCoverSticker(opts: BookStickerOptions): Promis
 
   // If no cover image was fetched, generate a stylized graphic cover using design system tokens
   if (!coverImageBuffer) {
-    const safeTitle = (opts.title || "Growth Book").replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    const safeAuthor = (opts.author || "ReadToChange").replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const safeTitle = escapeHtml((opts.title || "Growth Book").slice(0, 120));
+    const safeAuthor = escapeHtml((opts.author || "ReadToChange").slice(0, 80));
     const fallbackSvg = `
       <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
         <rect width="${width}" height="${height}" fill="#FFA83A" />

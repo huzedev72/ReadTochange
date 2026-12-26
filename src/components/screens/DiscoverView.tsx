@@ -389,7 +389,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                   </span>
                 </div>
 
-                {book.previewUrl && (
+                {book.previewUrl && /^https?:\/\//i.test(book.previewUrl) && (
                   <div className="flex flex-col items-center gap-1">
                     <a
                       href={book.previewUrl}

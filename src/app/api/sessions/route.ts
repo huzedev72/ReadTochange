@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { validateTelegramInitData } from "@/lib/telegram/auth";
 import { evaluateUserStreak } from "@/lib/streak";
+import { cleanString, isValidBookId, parseBoundedInt } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -34,12 +35,20 @@ export async function POST(req: Request) {
       actionItem,
     } = body;
 
-    if (!bookId || !durationMinutes || !pagesRead) {
+    const dur = parseBoundedInt(durationMinutes, 1, 600);
+    const pages = parseBoundedInt(pagesRead, 1, 2000);
+    if (!isValidBookId(bookId) || dur === null || pages === null) {
       return NextResponse.json(
-        { error: "Missing required fields: bookId, durationMinutes, pagesRead" },
+        { error: "Invalid bookId, durationMinutes (1-600), or pagesRead (1-2000)" },
         { status: 400 }
       );
     }
+
+    const safeTakeaway = cleanString(takeaway, 1000);
+    const safeReflectionQuestion =
+      cleanString(reflectionQuestion, 300) || "What stood out to you in today's reading?";
+    const safeReflectionAnswer = cleanString(reflectionAnswer, 1000);
+    const safeActionItem = cleanString(actionItem, 280);
 
     const book = await prisma.book.findUnique({
       where: { id: bookId },
@@ -54,24 +63,23 @@ export async function POST(req: Request) {
       data: {
         userId: user.id,
         bookId,
-        durationMinutes: parseInt(String(durationMinutes), 10),
-        pagesRead: parseInt(String(pagesRead), 10),
-        takeaway: takeaway || null,
-        reflectionQuestion:
-          reflectionQuestion || "What stood out to you in today's reading?",
-        reflectionAnswer: reflectionAnswer || null,
-        actionItem: actionItem || null,
+        durationMinutes: dur,
+        pagesRead: pages,
+        takeaway: safeTakeaway,
+        reflectionQuestion: safeReflectionQuestion,
+        reflectionAnswer: safeReflectionAnswer,
+        actionItem: safeActionItem,
       },
     });
 
     // 2. If actionItem was provided, add to UserAction checklist
     let newAction = null;
-    if (actionItem && actionItem.trim() !== "") {
+    if (safeActionItem) {
       newAction = await prisma.userAction.create({
         data: {
           userId: user.id,
           bookId,
-          description: actionItem.trim(),
+          description: safeActionItem,
         },
       });
     }
@@ -87,7 +95,7 @@ export async function POST(req: Request) {
     });
 
     const previousPage = existingUserBook ? existingUserBook.currentPage : 0;
-    const newPage = Math.min(book.totalPages, previousPage + parseInt(String(pagesRead), 10));
+    const newPage = Math.min(book.totalPages, previousPage + pages);
     const isFinished = newPage >= book.totalPages;
 
     const updatedUserBook = await prisma.userBook.upsert({
@@ -153,6 +161,7 @@ export async function POST(req: Request) {
         lastReadAt: now,
         streakDays: newStreak,
         activeBookId: nextActiveBookId,
+        snoozedUntil: null,
       },
     });
 

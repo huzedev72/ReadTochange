@@ -10,9 +10,18 @@ jobs:
   dispatch-reminders:
     name: Dispatch Scheduled Reminders
     runs-on: ubuntu-latest
+    concurrency:
+      group: reminders-cron
+      cancel-in-progress: false
     steps:
       - name: Ping ReadToChange Reminders Endpoint
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          curl -s -f -X GET "https://readtochange.vercel.app/api/cron/reminders?secret=readtochange_local_cron_secret_2026" \
-            -H "Authorization: Bearer readtochange_local_cron_secret_2026" \
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET repository secret is not configured." >&2
+            exit 1
+          fi
+          curl -sS -f -X GET "https://readtochange.vercel.app/api/cron/reminders" \
+            -H "Authorization: Bearer $CRON_SECRET" \
             -H "User-Agent: GitHub-Actions-Cron"

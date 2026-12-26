@@ -78,6 +78,7 @@ export default function App() {
   const [isGoalPickerOpen, setIsGoalPickerOpen] = useState<boolean>(false);
   const [isTrackOwnBookOpen, setIsTrackOwnBookOpen] = useState<boolean>(false);
   const [isFocusTimerOpen, setIsFocusTimerOpen] = useState<boolean>(false);
+  const [timerTargetOverride, setTimerTargetOverride] = useState<number | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [finishedCelebrationBook, setFinishedCelebrationBook] = useState<Book | null>(null);
 
@@ -99,8 +100,11 @@ export default function App() {
   useEffect(() => {
     async function initUser() {
       try {
-        // 1. Check if goals were passed in URL (from Telegram Bot "Show me my books →")
+        // 1. Check URL deep-link parameters from Telegram Bot buttons
         let urlGoals: string[] = [];
+        let urlTab: NavTab | null = null;
+        let urlAction: string | null = null;
+        let urlTargetMinutes: number | null = null;
         if (typeof window !== "undefined") {
           try {
             const params = new URLSearchParams(window.location.search);
@@ -110,6 +114,23 @@ export default function App() {
                 .split(",")
                 .map((g) => g.trim().toLowerCase())
                 .filter(Boolean);
+            }
+            const tabParam = params.get("tab")?.toLowerCase();
+            if (
+              tabParam === "home" ||
+              tabParam === "discover" ||
+              tabParam === "library" ||
+              tabParam === "progress"
+            ) {
+              urlTab = tabParam;
+            }
+            const actionParam = params.get("action")?.toLowerCase();
+            if (actionParam === "timer" || actionParam === "log") {
+              urlAction = actionParam;
+            }
+            const targetParam = parseInt(params.get("target") || "", 10);
+            if (Number.isFinite(targetParam) && targetParam >= 1 && targetParam <= 240) {
+              urlTargetMinutes = targetParam;
             }
           } catch (e) {
             // ignore
@@ -180,7 +201,7 @@ export default function App() {
           if (!hasActiveBook) {
             setCurrentTab("discover");
           } else {
-            setCurrentTab("home");
+            setCurrentTab(urlTab || "home");
           }
         } else if (sync?.selectedGoalIds && sync.selectedGoalIds.length > 0) {
           setHasCompletedOnboarding(true);
@@ -189,18 +210,30 @@ export default function App() {
             localStorage.setItem("readtochange_onboarded", "true");
           }
           loadDiscoveryBooks(sync.selectedGoalIds);
-          setCurrentTab("home");
+          setCurrentTab(urlTab || "home");
         } else if (hasActiveBook) {
           setHasCompletedOnboarding(true);
           if (typeof window !== "undefined") {
             localStorage.setItem("readtochange_onboarded", "true");
           }
-          setCurrentTab("home");
+          setCurrentTab(urlTab || "home");
         } else {
           const onboarded = typeof window !== "undefined" ? localStorage.getItem("readtochange_onboarded") : null;
           if (!onboarded) {
             setHasCompletedOnboarding(false);
+          } else if (urlTab) {
+            setCurrentTab(urlTab);
           }
+        }
+
+        // Apply Telegram reminder button deep-link actions once hydrated
+        if (hasActiveBook && urlAction === "timer") {
+          if (urlTargetMinutes !== null) {
+            setTimerTargetOverride(urlTargetMinutes);
+          }
+          setIsFocusTimerOpen(true);
+        } else if (hasActiveBook && urlAction === "log") {
+          setIsLoggingSession(true);
         }
       } catch (err) {
         console.error("Error during initUser:", err);
@@ -461,6 +494,7 @@ export default function App() {
 
   const handleFinishFocusTimer = (minutesSpent: number) => {
     setIsFocusTimerOpen(false);
+    setTimerTargetOverride(null);
     setIsLoggingSession(true);
   };
 
@@ -746,8 +780,11 @@ export default function App() {
             <FocusTimerModal
               isOpen={isFocusTimerOpen}
               book={activeBook}
-              targetMinutes={dailyTarget}
-              onClose={() => setIsFocusTimerOpen(false)}
+              targetMinutes={timerTargetOverride ?? dailyTarget}
+              onClose={() => {
+                setIsFocusTimerOpen(false);
+                setTimerTargetOverride(null);
+              }}
               onFinishReading={handleFinishFocusTimer}
             />
 

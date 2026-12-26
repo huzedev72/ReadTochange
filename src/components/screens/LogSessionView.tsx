@@ -179,6 +179,7 @@ export const LogSessionView: React.FC<LogSessionViewProps> = ({
                 onChange={(e) => setTakeaway(e.target.value)}
                 placeholder="Write a quick thought or takeaway (optional)..."
                 rows={3}
+                maxLength={1000}
                 className="w-full bg-[#222222] text-white placeholder-neutral-500 rounded-[18px] p-3 text-sm font-poppins focus:outline-none focus:ring-2 focus:ring-[#FFA83A] border border-white/10 resize-none"
               />
             </div>
@@ -197,6 +198,7 @@ export const LogSessionView: React.FC<LogSessionViewProps> = ({
                   value={actionItem}
                   onChange={(e) => setActionItem(e.target.value)}
                   placeholder="e.g. Put book on pillow / Delete 1 distracting app..."
+                  maxLength={280}
                   className="w-full bg-white text-[#0E0E0E] placeholder-neutral-500 rounded-full px-4 py-2.5 text-sm font-poppins font-semibold focus:outline-none focus:ring-2 focus:ring-[#0E0E0E] border border-black/10 mt-1"
                 />
               </div>

@@ -1,8 +1,8 @@
 import { Bot, InlineKeyboard, InputFile } from "grammy";
 import { prisma } from "@/lib/db";
 import { sendMascotSticker } from "./stickers";
-import * as path from "path";
-import * as fs from "fs";
+import { evaluateUserStreak } from "@/lib/streak";
+import { escapeHtml, isValidReminderTime } from "@/lib/validation";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 
@@ -41,23 +41,10 @@ export function getAppUrl(path = ""): string {
 }
 
 export function getAdminTelegramId(): string {
-  if (process.env.ADMIN_TELEGRAM_ID) return process.env.ADMIN_TELEGRAM_ID.trim();
-  try {
-    const envPath = path.resolve(process.cwd(), ".env");
-    if (fs.existsSync(envPath)) {
-      const match = fs.readFileSync(envPath, "utf-8").match(/ADMIN_TELEGRAM_ID="?([^"\r\n]+)"?/);
-      if (match && match[1]) return match[1].trim();
-    }
-  } catch (e) {}
-  return "1594689197";
+  return process.env.ADMIN_TELEGRAM_ID?.trim() || "";
 }
 
-export function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
+export { escapeHtml };
 
 export function buildGoalKeyboard(selectedGoalIds: string[], appUrl: string): InlineKeyboard {
   const kb = new InlineKeyboard();
@@ -212,6 +199,10 @@ if (bot) {
   // T1 Interactive Goal Toggle Callback
   bot.callbackQuery(/^toggle_goal:(.+)$/, async (ctx) => {
     const goalId = ctx.match[1];
+    if (!T1_GOALS.some((g) => g.id === goalId)) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
     const telegramId = String(ctx.from?.id);
     const appUrl = getAppUrl();
 
@@ -287,12 +278,24 @@ if (bot) {
     }
   });
 
-  // T2 Snooze Callback (Saves snoozedUntil in database)
+  // T2 Snooze Callback (Saves snoozedUntil in database unless user already read today)
   bot.callbackQuery("snooze:30", async (ctx) => {
     const telegramId = String(ctx.from?.id);
     const snoozedUntil = new Date(Date.now() + 30 * 60 * 1000);
 
     try {
+      const user = await prisma.user.findUnique({ where: { telegramId } });
+      if (user) {
+        const evalResult = evaluateUserStreak(
+          user.lastReadAt,
+          user.streakDays,
+          user.timezone || "UTC"
+        );
+        if (evalResult.hasReadToday) {
+          await ctx.answerCallbackQuery({ text: "You already read today!" });
+          return;
+        }
+      }
       await prisma.user.updateMany({
         where: { telegramId },
         data: { snoozedUntil },
@@ -327,6 +330,10 @@ if (bot) {
   // Save selected reminder time
   bot.callbackQuery(/^set_time:(.+)$/, async (ctx) => {
     const chosenTime = ctx.match[1];
+    if (!isValidReminderTime(chosenTime)) {
+      await ctx.answerCallbackQuery({ text: "Invalid time." });
+      return;
+    }
     const telegramId = String(ctx.from?.id);
 
     try {
@@ -363,8 +370,15 @@ if (bot) {
         return ctx.reply("Start your reading journey first! Use /start.");
       }
 
-      const activeBook = user.userBooks[0]?.book;
-      const streak = user.streakDays;
+      const activeBook =
+        (user.activeBookId && user.userBooks.find((ub) => ub.bookId === user.activeBookId)?.book) ||
+        user.userBooks[0]?.book;
+      const streakEval = evaluateUserStreak(
+        user.lastReadAt,
+        user.streakDays,
+        user.timezone || "UTC"
+      );
+      const streak = streakEval.effectiveStreak;
       const appUrl = getAppUrl();
 
       const kb = new InlineKeyboard();
@@ -377,14 +391,22 @@ if (bot) {
       // Send Proud mascot sticker (Momentum & Streak)
       await sendMascotSticker(bot, ctx.chat?.id || telegramId, "mascot_proud.webp", appUrl);
 
+      const statusLine =
+        streakEval.flameState === "at_risk"
+          ? "⚠️ <b>At risk today</b> — read today to keep your flame alive!\n\n"
+          : streakEval.flameState === "lost"
+          ? "💨 <b>Extinguished</b> — read today to reignite from Day 1!\n\n"
+          : "";
+
       await ctx.reply(
-        `🔥 *Reading Momentum: ${streak}-Day Flame*\n\n` +
+        `🔥 <b>Reading Momentum: ${streak}-Day Flame</b>\n\n` +
+          statusLine +
           (activeBook
-            ? `📖 Currently Reading: *${activeBook.title}*\n🎯 Daily Target: *${user.dailyTarget} mins*\n\n`
+            ? `📖 Currently Reading: <b>${escapeHtml(activeBook.title)}</b>\n🎯 Daily Target: <b>${user.dailyTarget} mins</b>\n\n`
             : "No active book yet. Open the app to pick your first book!\n\n") +
-          `🛡 *The Atomic Rule:* Never miss twice.\nKeep your flame burning today!`,
+          `🛡 <b>The Atomic Rule:</b> Never miss twice.\nKeep your flame burning today!`,
         {
-          parse_mode: "Markdown",
+          parse_mode: "HTML",
           reply_markup: kb,
         }
       );
@@ -470,7 +492,7 @@ if (bot) {
       // 3. Send Notification Body
       await ctx.reply(
         `<b>Time to read.</b>\n` +
-          `<b>${dailyTarget} minutes</b> with <i>${bookTitle}</i>. That’s all.`,
+          `<b>${dailyTarget} minutes</b> with <i>${escapeHtml(bookTitle)}</i>. That’s all.`,
         {
           parse_mode: "HTML",
           reply_markup: kb,
@@ -533,7 +555,7 @@ if (bot) {
       }
 
       await ctx.reply(
-        `📖 <b>${title}</b> ${author}\n\n` +
+        `📖 <b>${escapeHtml(title)}</b> ${escapeHtml(author)}\n\n` +
           `<i>"Books are the input. Change is the outcome."</i>\n\n` +
           `⏱ <b>Daily Target:</b> ${dailyTarget} minutes\n` +
           `⚡ Keep your habit alive today — even small sessions compound!`,
@@ -618,8 +640,8 @@ if (bot) {
       const senderId = String(ctx.from?.id || "");
       const adminId = getAdminTelegramId();
 
-      // If ADMIN_TELEGRAM_ID is configured, protect it
-      if (adminId && senderId !== adminId) {
+      // Only allow the configured ADMIN_TELEGRAM_ID (fail closed if unset)
+      if (!adminId || senderId !== adminId) {
         await ctx.reply("🔒 This command is reserved for the founder/admin.");
         return;
       }
@@ -658,13 +680,13 @@ if (bot) {
       const username = ctx.from?.username || null;
       const firstName = ctx.from?.first_name || null;
 
-      // 1. Store in database
+      // 1. Store in database (capped length)
       await prisma.feedback.create({
         data: {
           telegramId: senderId,
-          username,
-          firstName,
-          message: feedbackContent,
+          username: username ? username.slice(0, 64) : null,
+          firstName: firstName ? firstName.slice(0, 64) : null,
+          message: feedbackContent.slice(0, 500),
           source: "telegram",
         },
       });

@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { validateTelegramInitData } from "@/lib/telegram/auth";
+import {
+  ALLOWED_GOAL_IDS,
+  isValidReminderTime,
+  isValidTimeZone,
+  parseBoundedInt,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -25,28 +31,45 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
-    // 1. Update user fields
+    // 1. Update user fields (strictly validated)
+    const safeDailyTarget =
+      dailyTarget !== undefined ? parseBoundedInt(dailyTarget, 1, 240) : null;
+    const safeReminderTime = isValidReminderTime(reminderTime)
+      ? reminderTime
+      : undefined;
+    const safeTimezone = isValidTimeZone(timezone) ? timezone.trim() : undefined;
+    const safeOffset =
+      timezoneOffset !== undefined ? parseBoundedInt(timezoneOffset, -840, 840) : null;
+
     await prisma.user.update({
       where: { id: user.id },
       data: {
-        dailyTarget: typeof dailyTarget === "number" ? dailyTarget : undefined,
-        reminderTime: typeof reminderTime === "string" ? reminderTime : undefined,
-        timezone: typeof timezone === "string" && timezone.trim() ? timezone : undefined,
-        timezoneOffset: typeof timezoneOffset === "number" ? timezoneOffset : undefined,
+        dailyTarget: safeDailyTarget ?? undefined,
+        reminderTime: safeReminderTime,
+        timezone: safeTimezone,
+        timezoneOffset: safeOffset ?? undefined,
+        ...(safeReminderTime ? { snoozedUntil: null } : {}),
       },
     });
 
-    // 2. Update selected goals if provided
+    // 2. Update selected goals if provided (allowlisted, deduplicated, capped at 3)
     if (Array.isArray(selectedGoalIds)) {
-      // Clear existing goals
+      const uniqueValidGoals = Array.from(
+        new Set(
+          selectedGoalIds
+            .filter((g): g is string => typeof g === "string")
+            .map((g) => g.trim().toLowerCase())
+            .filter((g) => ALLOWED_GOAL_IDS.has(g))
+        )
+      ).slice(0, 3);
+
       await prisma.userGoal.deleteMany({
         where: { userId: user.id },
       });
 
-      // Insert new goals
-      if (selectedGoalIds.length > 0) {
+      if (uniqueValidGoals.length > 0) {
         await prisma.userGoal.createMany({
-          data: selectedGoalIds.map((goalId: string) => ({
+          data: uniqueValidGoals.map((goalId) => ({
             userId: user.id,
             goalId,
           })),

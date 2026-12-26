@@ -3,6 +3,7 @@ import { Mascot } from "@/components/ui/Mascot";
 import { INITIAL_GOALS } from "@/data/mockData";
 import { X, Bell, Target, Sparkles, Send, RotateCcw, Check, ArrowRight, MessageSquareHeart } from "lucide-react";
 import { hapticLight, hapticSuccess } from "@/lib/haptics";
+import { getAuthHeader } from "@/lib/api/client";
 
 interface SettingsDrawerProps {
   isOpen: boolean;
@@ -25,11 +26,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   reminderTime,
   onUpdateReminderTime,
 }) => {
-  if (!isOpen) return null;
-
   const [feedbackText, setFeedbackText] = useState("");
   const [isSendingFeedback, setIsSendingFeedback] = useState(false);
   const [feedbackSuccess, setFeedbackSuccess] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+
+  if (!isOpen) return null;
 
   const handleClose = () => {
     hapticLight();
@@ -40,26 +42,30 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     if (!feedbackText.trim() || isSendingFeedback) return;
     hapticSuccess();
     setIsSendingFeedback(true);
+    setFeedbackError(null);
     try {
-      const tgUser = typeof window !== "undefined" ? (window as any).Telegram?.WebApp?.initDataUnsafe?.user : null;
       const res = await fetch("/api/feedback", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeader(),
+        },
         body: JSON.stringify({
           message: feedbackText.trim(),
           source: "webapp_settings",
-          telegramId: tgUser?.id ? String(tgUser.id) : null,
-          username: tgUser?.username || null,
-          firstName: tgUser?.first_name || null,
         }),
       });
       if (res.ok) {
         setFeedbackSuccess(true);
         setFeedbackText("");
         setTimeout(() => setFeedbackSuccess(false), 4000);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setFeedbackError(data?.error || "Could not send note right now. Please try again.");
       }
     } catch (e) {
       console.error("Failed to send feedback:", e);
+      setFeedbackError("Network error. Please try again.");
     } finally {
       setIsSendingFeedback(false);
     }
@@ -267,6 +273,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 className="w-full bg-[#121212] border border-white/15 focus:border-[#FFA83A] rounded-[16px] px-3.5 py-2.5 text-xs text-white placeholder-neutral-500 outline-none transition-colors"
                 maxLength={280}
               />
+              {feedbackError && (
+                <p className="text-[11px] font-poppins text-red-400 text-left px-1">
+                  {feedbackError}
+                </p>
+              )}
               <button
                 type="button"
                 onClick={handleSendFeedback}

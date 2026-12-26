@@ -1,6 +1,13 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { validateTelegramInitData } from "@/lib/telegram/auth";
+import {
+  ALLOWED_BOOK_STATUSES,
+  cleanString,
+  isValidBookId,
+  parseBoundedInt,
+  sanitizeHttpUrl,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -25,12 +32,22 @@ export async function POST(req: Request) {
     const body = await req.json();
     const { bookId, status = "READING", dailyTarget, currentPage } = body;
 
-    if (!bookId) {
+    if (!isValidBookId(bookId)) {
       return NextResponse.json(
-        { error: "bookId is required" },
+        { error: "A valid bookId is required" },
         { status: 400 }
       );
     }
+
+    if (typeof status !== "string" || !ALLOWED_BOOK_STATUSES.has(status)) {
+      return NextResponse.json(
+        { error: "Invalid status value" },
+        { status: 400 }
+      );
+    }
+
+    const safeDailyTarget =
+      dailyTarget !== undefined ? parseBoundedInt(dailyTarget, 1, 240) : null;
 
     // Verify book exists, or auto-create if metadata was provided
     let book = await prisma.book.findUnique({
@@ -38,27 +55,48 @@ export async function POST(req: Request) {
     });
 
     if (!book) {
-      if (body.title) {
+      const cleanTitle = cleanString(body?.title, 200);
+      if (cleanTitle) {
+        const cleanAuthor = cleanString(body?.author, 150) || "Unknown Author";
+        const safeTotalPages = parseBoundedInt(body?.totalPages, 1, 10000) ?? 250;
+        const safeCoverUrl = sanitizeHttpUrl(body?.coverUrl);
+        const safeCategory = cleanString(body?.growthCategory, 60) || "Personal Growth";
+        const safeAiHook = cleanString(body?.aiHook, 280) || `Read ${cleanTitle} to transform your life.`;
+        const safeWhy = cleanString(body?.whyThisBook, 500) || "A high-impact book for your personal growth.";
+        const safeMascotTake = cleanString(body?.mascotTake, 500) || "Show up every day and apply what you learn.";
+        const safeSummary = cleanString(body?.summary, 2000) || `Read ${cleanTitle}.`;
+        const safeKeyIdeas = Array.isArray(body?.keyIdeas)
+          ? body.keyIdeas
+              .map((idea: unknown) => cleanString(idea, 300))
+              .filter((idea: string | null): idea is string => Boolean(idea))
+              .slice(0, 5)
+          : [];
+        const isCatalogPrefix = bookId.startsWith("gb-") || bookId.startsWith("ol-");
+
         book = await prisma.book.create({
           data: {
             id: bookId,
-            title: body.title,
-            author: body.author || "Unknown Author",
-            totalPages: body.totalPages ? parseInt(String(body.totalPages), 10) : 250,
-            coverUrl: body.coverUrl || null,
-            growthCategory: body.growthCategory || "Personal Growth",
-            aiHook: body.aiHook || `Read ${body.title} to transform your life.`,
-            whyThisBook: body.whyThisBook || "A high-impact book for your personal growth.",
-            mascotTake: body.mascotTake || "Show up every day and apply what you learn.",
-            summary: body.summary || `Read ${body.title}.`,
-            keyIdeasJson: JSON.stringify(body.keyIdeas || []),
-            isCustom: false,
+            title: cleanTitle,
+            author: cleanAuthor,
+            totalPages: safeTotalPages,
+            coverUrl: safeCoverUrl,
+            growthCategory: safeCategory,
+            aiHook: safeAiHook,
+            whyThisBook: safeWhy,
+            mascotTake: safeMascotTake,
+            summary: safeSummary,
+            keyIdeasJson: JSON.stringify(safeKeyIdeas),
+            isCustom: !isCatalogPrefix,
+            createdByUserId: isCatalogPrefix ? null : user.id,
           },
         });
       } else {
         return NextResponse.json({ error: "Book not found" }, { status: 404 });
       }
     }
+
+    const safeCurrentPage =
+      currentPage !== undefined ? parseBoundedInt(currentPage, 0, book.totalPages) : null;
 
     // Handle Unsave / Remove from saved
     if (status === "UNSAVED" || status === "REMOVED") {
@@ -181,7 +219,7 @@ export async function POST(req: Request) {
         where: { id: user.id },
         data: {
           activeBookId: bookId,
-          dailyTarget: typeof dailyTarget === "number" ? dailyTarget : undefined,
+          dailyTarget: safeDailyTarget ?? undefined,
         },
       });
     }
@@ -208,14 +246,14 @@ export async function POST(req: Request) {
       },
       update: {
         status,
-        ...(typeof currentPage === "number" ? { currentPage } : {}),
+        ...(safeCurrentPage !== null ? { currentPage: safeCurrentPage } : {}),
         ...(status === "FINISHED" ? { finishedAt: new Date() } : {}),
       },
       create: {
         userId: user.id,
         bookId,
         status,
-        currentPage: typeof currentPage === "number" ? currentPage : 0,
+        currentPage: safeCurrentPage ?? 0,
         startedAt: new Date(),
         ...(status === "FINISHED" ? { finishedAt: new Date() } : {}),
       },

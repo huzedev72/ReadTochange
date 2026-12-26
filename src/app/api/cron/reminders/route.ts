@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { bot, getAppUrl } from "@/lib/telegram/bot";
 import { sendMascotSticker } from "@/lib/telegram/stickers";
+import { escapeHtml, safeEqual } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -14,20 +15,22 @@ function makeBtn(text: string, url: string) {
 
 export async function GET(req: Request) {
   try {
-    const url = new URL(req.url);
-    const querySecret = url.searchParams.get("secret");
-    const isForce = url.searchParams.get("force") === "true";
-    const targetTelegramId = url.searchParams.get("target");
+    const cronSecret = process.env.CRON_SECRET;
+    if (!cronSecret) {
+      return NextResponse.json(
+        { error: "Server misconfigured: CRON_SECRET missing" },
+        { status: 500 }
+      );
+    }
 
-    const authHeader = req.headers.get("authorization");
-    const cronSecret = process.env.CRON_SECRET || "readtochange_local_cron_secret_2026";
+    const authHeader = req.headers.get("authorization") || "";
+    const bearerToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const headerSecret = req.headers.get("x-cron-secret") || "";
 
-    // Allow Vercel CRON, GitHub Actions, manual ?secret=..., or matching header
     const isAuthorized =
-      !cronSecret ||
-      authHeader === `Bearer ${cronSecret}` ||
-      req.headers.get("x-cron-secret") === cronSecret ||
-      querySecret === cronSecret;
+      safeEqual(bearerToken, cronSecret) || safeEqual(headerSecret, cronSecret);
 
     if (!isAuthorized) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -37,6 +40,18 @@ export async function GET(req: Request) {
       return NextResponse.json(
         { message: "Bot not initialized (TELEGRAM_BOT_TOKEN missing)" },
         { status: 200 }
+      );
+    }
+
+    const url = new URL(req.url);
+    const isForce = url.searchParams.get("force") === "true";
+    const targetTelegramId = url.searchParams.get("target")?.trim() || "";
+
+    // Only allow forced sends when explicitly targeting a single Telegram ID
+    if (isForce && !/^\d+$/.test(targetTelegramId)) {
+      return NextResponse.json(
+        { error: "force=true requires a valid numeric target parameter" },
+        { status: 400 }
       );
     }
 
@@ -58,12 +73,13 @@ export async function GET(req: Request) {
     });
 
     let sentCount = 0;
-    const details: any[] = [];
+    let skippedCount = 0;
+    let errorCount = 0;
 
     for (const u of users) {
       const userTz = u.timezone && u.timezone.trim() ? u.timezone : "UTC";
-      let userTimeStr = "20:30";
-      let userDateStr = "2026-11-05";
+      let userTimeStr: string;
+      let userDateStr: string;
 
       try {
         userTimeStr = new Intl.DateTimeFormat("en-GB", {
@@ -78,7 +94,7 @@ export async function GET(req: Request) {
           month: "2-digit",
           day: "2-digit",
         }).format(now);
-      } catch (e) {
+      } catch {
         const currentHours = String(now.getUTCHours()).padStart(2, "0");
         const currentMinutes = String(now.getUTCMinutes()).padStart(2, "0");
         userTimeStr = `${currentHours}:${currentMinutes}`;
@@ -101,24 +117,30 @@ export async function GET(req: Request) {
           if (lastReadDateStr === userDateStr) {
             hasReadToday = true;
           }
-        } catch (e) {}
+        } catch {
+          hasReadToday = false;
+        }
       }
 
-      // If user already read today and not snoozed/forced, no reminder needed!
-      if (hasReadToday && !isSnoozedDue && !isForce) {
-        details.push({ telegramId: u.telegramId, status: "skipped_already_read_today", userDateStr });
+      // If user already read today, skip reminder and clear any leftover snooze
+      if (hasReadToday && !isForce) {
+        if (isSnoozedDue) {
+          await prisma.user.update({
+            where: { id: u.id },
+            data: { snoozedUntil: null },
+          });
+        }
+        skippedCount++;
         continue;
       }
 
       // If not snoozed and not forced: evaluate daily reminder window
       if (!isSnoozedDue && !isForce) {
-        // Prevent duplicate reminders for the same calendar date
         if (u.lastReminderDate === userDateStr) {
-          details.push({ telegramId: u.telegramId, status: "skipped_already_reminded_today", userDateStr });
+          skippedCount++;
           continue;
         }
 
-        // Compare local time against reminder time (e.g. 07:30)
         const [curH, curM] = userTimeStr.split(":").map(Number);
         const curMinutes = (isNaN(curH) ? 0 : curH) * 60 + (isNaN(curM) ? 0 : curM);
 
@@ -128,16 +150,49 @@ export async function GET(req: Request) {
         const diff = Math.abs(curMinutes - remMinutes);
         const minDiff = Math.min(diff, 1440 - diff);
 
-        // Window match: within 25 minutes of selected reminder time
-        if (minDiff > 25) {
-          details.push({
-            telegramId: u.telegramId,
-            status: "skipped_outside_time_window",
-            userTimeStr,
-            reminderTime: u.reminderTime,
-            userTz,
-          });
+        // Window match: within 20 minutes of selected reminder time
+        if (minDiff > 20) {
+          skippedCount++;
           continue;
+        }
+      }
+
+      // Atomically claim the send slot BEFORE contacting Telegram to prevent duplicate sends
+      // from overlapping cron runs or retries.
+      if (!isForce) {
+        if (isSnoozedDue) {
+          const claim = await prisma.user.updateMany({
+            where: {
+              id: u.id,
+              snoozedUntil: { lte: now },
+            },
+            data: {
+              snoozedUntil: null,
+              lastReminderDate: userDateStr,
+            },
+          });
+          if (claim.count === 0) {
+            skippedCount++;
+            continue;
+          }
+        } else {
+          const claim = await prisma.user.updateMany({
+            where: {
+              id: u.id,
+              OR: [
+                { lastReminderDate: null },
+                { lastReminderDate: { not: userDateStr } },
+              ],
+            },
+            data: {
+              lastReminderDate: userDateStr,
+              snoozedUntil: null,
+            },
+          });
+          if (claim.count === 0) {
+            skippedCount++;
+            continue;
+          }
         }
       }
 
@@ -146,7 +201,7 @@ export async function GET(req: Request) {
         (u.activeBookId && u.userBooks.find((ub) => ub.bookId === u.activeBookId)) ||
         u.userBooks[0];
       const activeBook = activeUserBook?.book;
-      const bookTitle = activeBook ? activeBook.title : "your focus book";
+      const bookTitle = escapeHtml(activeBook ? activeBook.title : "your focus book");
       const dailyTarget = u.dailyTarget || 15;
 
       // Evaluate if missed yesterday (over 34 hours since last read) -> Screen T3 Missed Day
@@ -154,14 +209,9 @@ export async function GET(req: Request) {
         ? now.getTime() - new Date(u.lastReadAt).getTime() > 34 * 60 * 60 * 1000
         : false;
 
-      // 1. Send Sticker
-      const stickerName = isMissedDay ? "mascot_sleepy.webp" : "mascot_curious.webp";
-      await sendMascotSticker(bot, u.telegramId, stickerName, appUrl);
-
-      // 2. Send Message
       try {
+        // Send message and mascot sticker inside the same try/catch so failed sends don't orphan stickers
         if (isMissedDay && !isSnoozedDue) {
-          // Screen T3 · Missed Day
           await bot.api.sendMessage(
             u.telegramId,
             `<b>Missed yesterday?</b>\n` +
@@ -182,8 +232,8 @@ export async function GET(req: Request) {
               },
             }
           );
+          await sendMascotSticker(bot, u.telegramId, "mascot_sleepy.webp", appUrl);
         } else {
-          // Screen T2 · Daily Reminder (or Snoozed Reminder)
           const headline = isSnoozedDue
             ? `<b>⏰ Snooze Complete — Time to read!</b>\n`
             : `<b>Time to read.</b>\n`;
@@ -209,36 +259,25 @@ export async function GET(req: Request) {
               },
             }
           );
+          await sendMascotSticker(bot, u.telegramId, "mascot_curious.webp", appUrl);
         }
 
-        // 3. Mark as sent in DB & clear any pending snooze
-        await prisma.user.update({
-          where: { id: u.id },
-          data: {
-            lastReminderDate: userDateStr,
-            snoozedUntil: null,
-          },
-        });
-
         sentCount++;
-        details.push({
-          telegramId: u.telegramId,
-          status: "sent",
-          type: isSnoozedDue ? "snooze" : isMissedDay ? "missed_day" : "daily_reminder",
-          userTimeStr,
-          userTz,
-        });
       } catch (sendErr: any) {
-        console.error(`Failed to send reminder to telegramId ${u.telegramId}:`, sendErr?.message || sendErr);
-        details.push({ telegramId: u.telegramId, status: "error", error: sendErr?.message });
+        errorCount++;
+        console.error(
+          `Failed to send reminder to user ${u.id}:`,
+          sendErr?.message || sendErr
+        );
       }
     }
 
     return NextResponse.json({
       success: true,
       remindersSent: sentCount,
+      skippedCount,
+      errorCount,
       nowUtc: now.toISOString(),
-      details,
     });
   } catch (error) {
     console.error("Error in GET /api/cron/reminders:", error);

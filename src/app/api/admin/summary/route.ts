@@ -1,18 +1,34 @@
 import { NextResponse } from "next/server";
-import { getAdminCumulativeStats, formatAdminStatsTelegram } from "@/lib/admin/stats";
+import { getAdminCumulativeStats } from "@/lib/admin/stats";
+import { escapeHtml, safeEqual } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   try {
-    const { searchParams } = new URL(req.url);
-    const secret = searchParams.get("secret") || req.headers.get("x-admin-secret");
-    const expectedSecret = process.env.CRON_SECRET || "readtochange_local_cron_secret_2026";
-
-    // Allow in local dev or if valid secret provided
     const isDev = process.env.NODE_ENV !== "production";
-    if (!isDev && secret !== expectedSecret) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const expectedSecret = process.env.CRON_SECRET;
+
+    if (!isDev) {
+      if (!expectedSecret) {
+        return NextResponse.json(
+          { error: "Server misconfigured: CRON_SECRET missing" },
+          { status: 500 }
+        );
+      }
+
+      const authHeader = req.headers.get("authorization") || "";
+      const bearerToken = authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+      const headerSecret = req.headers.get("x-admin-secret") || "";
+
+      if (
+        !safeEqual(bearerToken, expectedSecret) &&
+        !safeEqual(headerSecret, expectedSecret)
+      ) {
+        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      }
     }
 
     const stats = await getAdminCumulativeStats();
@@ -156,8 +172,8 @@ export async function GET(req: Request) {
               .map(
                 (fb) => `
         <div class="feedback-item">
-          <span class="user-badge">${fb.username ? "@" + fb.username : fb.firstName || "Reader"}:</span>
-          <span>"${fb.message}"</span>
+          <span class="user-badge">${escapeHtml(fb.username ? "@" + fb.username : fb.firstName || "Reader")}:</span>
+          <span>"${escapeHtml(fb.message)}"</span>
         </div>`
               )
               .join("")

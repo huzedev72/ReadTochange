@@ -26,7 +26,13 @@ export async function PATCH(
     }
 
     const { id } = params;
+    if (!id || typeof id !== "string" || id.length > 280) {
+      return NextResponse.json({ error: "Invalid action id" }, { status: 400 });
+    }
     const body = await req.json();
+    if (typeof body?.completed !== "boolean") {
+      return NextResponse.json({ error: "completed must be a boolean" }, { status: 400 });
+    }
     const { completed } = body;
 
     // 1. Try finding UserAction by direct id
@@ -77,13 +83,12 @@ export async function PATCH(
       });
     }
 
-    // 4. Fallback for mock sessions (e.g. s1, s2) if user clicked on initial cards
+    // 4. Fallback for unmatched action items: create owned by current user without trusting client PK
     if (!action) {
       action = await prisma.userAction.create({
         data: {
-          id: id.startsWith("s") ? undefined : id,
           userId: user.id,
-          description: id,
+          description: id.trim().slice(0, 280),
           completedAt: completed ? new Date() : null,
         },
       });
