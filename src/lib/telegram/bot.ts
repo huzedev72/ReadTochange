@@ -2,7 +2,14 @@ import { Bot, InlineKeyboard, InputFile } from "grammy";
 import { prisma } from "@/lib/db";
 import { sendMascotSticker } from "./stickers";
 import { evaluateUserStreak } from "@/lib/streak";
-import { escapeHtml, isValidReminderTime } from "@/lib/validation";
+import { escapeHtml, isValidBookId, isValidReminderTime } from "@/lib/validation";
+import {
+  dispatchGroupDigest,
+  formatBookSparkHtml,
+  pickDigestBookForGroup,
+  pickDigestBookForUser,
+  sendBookSparkMessage,
+} from "./digest";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 
@@ -117,6 +124,42 @@ if (bot) {
     }
 
     const appUrl = getAppUrl();
+
+    // Handle deep-link start payloads from community group posts (/start book_<id> or /start discover)
+    const startPayload = typeof ctx.match === "string" ? ctx.match.trim() : "";
+    if (startPayload.startsWith("book_")) {
+      const bookId = startPayload.slice(5);
+      if (isValidBookId(bookId)) {
+        try {
+          const book = await prisma.book.findUnique({ where: { id: bookId } });
+          if (book && !book.isCustom) {
+            await sendBookSparkMessage(bot, String(ctx.chat?.id || telegramId), book, {
+              isGroup: false,
+              sourceType: "discover",
+              appUrl,
+            });
+            return;
+          }
+        } catch (e) {
+          console.error("Failed to handle /start book_ deep link:", e);
+        }
+      }
+    } else if (startPayload === "discover") {
+      const discoverKb = new InlineKeyboard();
+      const discoverUrl = `${appUrl}?tab=discover`;
+      if (discoverUrl.startsWith("https://") && !discoverUrl.includes("t.me")) {
+        discoverKb.webApp("Explore Books in ReadToChange →", discoverUrl);
+      } else {
+        discoverKb.url("Explore Books in ReadToChange →", discoverUrl);
+      }
+      return ctx.reply(
+        `📚 <b>Discover your next growth book</b>\n\nPick a book that matches your goals and start building a 15-minute daily habit.`,
+        {
+          parse_mode: "HTML",
+          reply_markup: discoverKb,
+        }
+      );
+    }
 
     // Set persistent bottom-left chat menu button to 'Read' (if valid https webapp URL)
     if (ctx.chat?.id) {
@@ -430,6 +473,7 @@ if (bot) {
       `*ReadToChange Bot Commands:*\n\n` +
         `/start - Launch your reading sanctuary & pick goals\n` +
         `/remind - Preview daily "Time to Read" notification (with mascot)\n` +
+        `/digest - Preview a Book Spark summary right here\n` +
         `/poster - Preview visual "Book Poster" reminder\n` +
         `/missed - Preview "Missed Yesterday" gentle reminder\n` +
         `/action - Preview "Put Insight into Action" follow-up\n` +
@@ -654,6 +698,110 @@ if (bot) {
     } catch (e) {
       console.error("Error in /stats command:", e);
       await ctx.reply("❌ Could not compute stats right now.");
+    }
+  });
+
+  // /digest - Preview a Book Spark summary (active book or new goal-matched book) in DM
+  bot.command("digest", async (ctx) => {
+    const telegramId = String(ctx.from?.id);
+    const appUrl = getAppUrl();
+
+    try {
+      const user = await prisma.user.findUnique({
+        where: { telegramId },
+        include: {
+          userGoals: { select: { goalId: true } },
+          userBooks: { include: { book: true } },
+        },
+      });
+
+      if (!user) {
+        const fallbackBook = await pickDigestBookForGroup();
+        if (!fallbackBook) {
+          return ctx.reply("No book summaries available right now. Send /start to begin!");
+        }
+        await sendBookSparkMessage(bot, String(ctx.chat?.id || telegramId), fallbackBook, {
+          isGroup: false,
+          sourceType: "discover",
+          appUrl,
+        });
+        return;
+      }
+
+      const picked = await pickDigestBookForUser(user);
+      if (!picked) {
+        return ctx.reply("No book summaries available right now. Open the app to pick a book!");
+      }
+
+      await sendBookSparkMessage(bot, String(ctx.chat?.id || telegramId), picked.book, {
+        isGroup: false,
+        sourceType: picked.sourceType,
+        appUrl,
+      });
+    } catch (e) {
+      console.error("Error in /digest command:", e);
+      await ctx.reply("Could not generate a Book Spark right now. Please try again soon!");
+    }
+  });
+
+  // /digest_preview - Admin preview of the Community Group Book Spark format
+  bot.command("digest_preview", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    try {
+      const book = await pickDigestBookForGroup();
+      if (!book) {
+        await ctx.reply("No high-quality catalog books found for a group digest.");
+        return;
+      }
+      const appUrl = getAppUrl();
+      const previewHtml =
+        `👀 <b>Group Preview (not posted):</b>\n\n` +
+        formatBookSparkHtml(book, { isGroup: true, sourceType: "discover" });
+      await ctx.reply(previewHtml, { parse_mode: "HTML" });
+      await ctx.reply(
+        `To send a live Book Spark to your community group right now, run /digest_post.\n` +
+          `<i>Automated schedule: Mon / Wed / Fri around ${escapeHtml(process.env.DIGEST_UTC_HOUR || "14")}:00 UTC.</i>`,
+        { parse_mode: "HTML" }
+      );
+      void appUrl;
+    } catch (e) {
+      console.error("Error in /digest_preview:", e);
+      await ctx.reply("Could not generate group preview.");
+    }
+  });
+
+  // /digest_post - Admin command to post a Book Spark to COMMUNITY_GROUP_ID immediately
+  bot.command("digest_post", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    try {
+      const appUrl = getAppUrl();
+      const res = await dispatchGroupDigest(bot, new Date(), appUrl, true);
+      if (res.sent) {
+        await ctx.reply(`✅ Posted Book Spark for <b>${escapeHtml(res.bookTitle || "book")}</b> to your community group!`, {
+          parse_mode: "HTML",
+        });
+      } else {
+        await ctx.reply(`⚠️ Could not post digest: <code>${escapeHtml(res.reason || "unknown")}</code>`, {
+          parse_mode: "HTML",
+        });
+      }
+    } catch (e: any) {
+      console.error("Error in /digest_post:", e);
+      await ctx.reply(`❌ Failed to post digest: <code>${escapeHtml(e?.message || "error")}</code>`, {
+        parse_mode: "HTML",
+      });
     }
   });
 

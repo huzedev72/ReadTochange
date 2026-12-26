@@ -145,6 +145,8 @@ export async function GET(req: Request) {
         username: user.username,
         dailyTarget: user.dailyTarget,
         reminderTime: user.reminderTime,
+        digestFrequency: user.digestFrequency,
+        digestMode: user.digestMode,
         streakDays: streakEval.effectiveStreak,
         flameState: streakEval.flameState,
         hasReadToday: streakEval.hasReadToday,

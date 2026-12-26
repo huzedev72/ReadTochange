@@ -61,6 +61,8 @@ export interface SyncResponse {
     username: string | null;
     dailyTarget: number;
     reminderTime: string;
+    digestFrequency?: "off" | "3x_week" | "weekly" | "daily";
+    digestMode?: "both" | "active" | "discover";
     streakDays: number;
     flameState?: "idle" | "at_risk" | "lost";
     hasReadToday?: boolean;
@@ -107,6 +109,8 @@ export async function saveUserSettings(settings: {
   selectedGoalIds?: string[];
   timezone?: string;
   timezoneOffset?: number;
+  digestFrequency?: "off" | "3x_week" | "weekly" | "daily";
+  digestMode?: "both" | "active" | "discover";
 }) {
   try {
     const tz = typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC";
@@ -156,6 +160,22 @@ export async function fetchBooks(params?: {
   } catch (err) {
     console.error("fetchBooks error:", err);
     return { books: [] };
+  }
+}
+
+export async function fetchBookById(bookId: string) {
+  try {
+    const res = await fetch(`/api/books/${encodeURIComponent(bookId)}`, {
+      headers: {
+        ...getAuthHeader(),
+      },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.book || null;
+  } catch (err) {
+    console.error("fetchBookById error:", err);
+    return null;
   }
 }
 

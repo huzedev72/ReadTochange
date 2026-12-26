@@ -30,6 +30,19 @@ export const ALLOWED_FEEDBACK_SOURCES = new Set([
   "telegram",
 ]);
 
+export const ALLOWED_DIGEST_FREQUENCIES = new Set([
+  "off",
+  "3x_week",
+  "weekly",
+  "daily",
+]);
+
+export const ALLOWED_DIGEST_MODES = new Set([
+  "both",
+  "active",
+  "discover",
+]);
+
 const ALLOWED_STICKER_COVER_HOSTS = new Set([
   "books.google.com",
   "books.googleusercontent.com",

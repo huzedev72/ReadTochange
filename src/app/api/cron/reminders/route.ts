@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { bot, getAppUrl } from "@/lib/telegram/bot";
 import { sendMascotSticker } from "@/lib/telegram/stickers";
+import { dispatchGroupDigest, dispatchUserDigestIfDue } from "@/lib/telegram/digest";
 import { escapeHtml, safeEqual } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
@@ -58,15 +59,16 @@ export async function GET(req: Request) {
     const now = new Date();
     const appUrl = getAppUrl();
 
-    // Find users who have reminders set
+    // Find users (include reading/finished books & goals for Book Spark digests)
     const users = await prisma.user.findMany({
       where: {
-        reminderTime: { not: "" },
         ...(targetTelegramId ? { telegramId: targetTelegramId } : {}),
       },
       include: {
+        userGoals: {
+          select: { goalId: true },
+        },
         userBooks: {
-          where: { status: "READING" },
           include: { book: true },
         },
       },
@@ -75,8 +77,25 @@ export async function GET(req: Request) {
     let sentCount = 0;
     let skippedCount = 0;
     let errorCount = 0;
+    let userDigestsSent = 0;
 
     for (const u of users) {
+      // 0. Check if Book Spark DM Digest is due (Mon/Wed/Fri around 10:00 AM local by default)
+      if (!isForce && u.digestFrequency && u.digestFrequency !== "off") {
+        try {
+          const digestSent = await dispatchUserDigestIfDue(bot, u, now, appUrl);
+          if (digestSent) userDigestsSent++;
+        } catch (digestErr: any) {
+          errorCount++;
+          console.error(`Failed to send digest to user ${u.id}:`, digestErr?.message || digestErr);
+        }
+      }
+
+      if (!u.reminderTime || u.reminderTime.trim() === "") {
+        skippedCount++;
+        continue;
+      }
+
       const userTz = u.timezone && u.timezone.trim() ? u.timezone : "UTC";
       let userTimeStr: string;
       let userDateStr: string;
@@ -196,10 +215,11 @@ export async function GET(req: Request) {
         }
       }
 
-      // Check focus book (prefer activeBookId)
+      // Check focus book (prefer activeBookId among READING books)
+      const readingUserBooks = u.userBooks.filter((ub) => ub.status === "READING");
       const activeUserBook =
-        (u.activeBookId && u.userBooks.find((ub) => ub.bookId === u.activeBookId)) ||
-        u.userBooks[0];
+        (u.activeBookId && readingUserBooks.find((ub) => ub.bookId === u.activeBookId)) ||
+        readingUserBooks[0];
       const activeBook = activeUserBook?.book;
       const bookTitle = escapeHtml(activeBook ? activeBook.title : "your focus book");
       const dailyTarget = u.dailyTarget || 15;
@@ -272,9 +292,27 @@ export async function GET(req: Request) {
       }
     }
 
+    // Dispatch Community Group Book Spark Digest (3x/week Mon/Wed/Fri around DIGEST_UTC_HOUR, atomic dedup)
+    let groupDigestSent = false;
+    let groupDigestReason: string | undefined;
+    if (!targetTelegramId) {
+      try {
+        const groupRes = await dispatchGroupDigest(bot, now, appUrl, false);
+        groupDigestSent = groupRes.sent;
+        groupDigestReason = groupRes.reason;
+      } catch (groupErr: any) {
+        errorCount++;
+        groupDigestReason = groupErr?.message || "group_digest_error";
+        console.error("Failed to dispatch group digest:", groupErr);
+      }
+    }
+
     return NextResponse.json({
       success: true,
       remindersSent: sentCount,
+      userDigestsSent,
+      groupDigestSent,
+      ...(groupDigestReason ? { groupDigestReason } : {}),
       skippedCount,
       errorCount,
       nowUtc: now.toISOString(),

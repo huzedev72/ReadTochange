@@ -14,6 +14,10 @@ interface SettingsDrawerProps {
   onUpdateDailyTarget: (minutes: number) => void;
   reminderTime: string;
   onUpdateReminderTime: (time: string) => void;
+  digestFrequency?: "off" | "3x_week" | "weekly" | "daily";
+  onUpdateDigestFrequency?: (freq: "off" | "3x_week" | "weekly" | "daily") => void;
+  digestMode?: "both" | "active" | "discover";
+  onUpdateDigestMode?: (mode: "both" | "active" | "discover") => void;
 }
 
 export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
@@ -25,6 +29,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onUpdateDailyTarget,
   reminderTime,
   onUpdateReminderTime,
+  digestFrequency = "3x_week",
+  onUpdateDigestFrequency,
+  digestMode = "both",
+  onUpdateDigestMode,
 }) => {
   const [feedbackText, setFeedbackText] = useState("");
   const [isSendingFeedback, setIsSendingFeedback] = useState(false);
@@ -224,7 +232,85 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
           </div>
         </div>
 
-        {/* 4. Telegram Bot Status Banner */}
+        {/* 4. Book Spark Digest Preferences */}
+        <div className="mb-4 text-left bg-[#181818] rounded-[22px] p-3.5 border border-white/10">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-[10px] font-poppins font-extrabold uppercase tracking-widest text-neutral-400 flex items-center gap-1.5">
+              <Sparkles size={12} className="text-[#FFA83A]" /> Book Spark Summaries
+            </span>
+            <span className="font-poppins font-bold text-[10px] text-[#FFA83A]">
+              {digestFrequency === "off"
+                ? "Off"
+                : digestFrequency === "weekly"
+                ? "Weekly"
+                : digestFrequency === "daily"
+                ? "Daily"
+                : "3× / week"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5 mb-2.5">
+            {(
+              [
+                { label: "3× / wk", value: "3x_week" },
+                { label: "Weekly", value: "weekly" },
+                { label: "Off", value: "off" },
+              ] as const
+            ).map((opt) => {
+              const isSelected = digestFrequency === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    hapticSuccess();
+                    onUpdateDigestFrequency?.(opt.value);
+                  }}
+                  className={`py-2 rounded-[14px] text-[11px] font-poppins font-bold border transition-all cursor-pointer ${
+                    isSelected
+                      ? "bg-[#FFA83A] text-[#0E0E0E] border-[#0E0E0E] shadow-[2px_2px_0px_#FFFFFF]"
+                      : "bg-[#121212] text-neutral-300 border-white/10 hover:border-white/20"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {digestFrequency !== "off" && (
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { label: "Both", value: "both" },
+                  { label: "My Book", value: "active" },
+                  { label: "Discover", value: "discover" },
+                ] as const
+              ).map((opt) => {
+                const isSelected = digestMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => {
+                      hapticLight();
+                      onUpdateDigestMode?.(opt.value);
+                    }}
+                    className={`py-1.5 rounded-[12px] text-[10px] font-poppins font-bold border transition-all cursor-pointer ${
+                      isSelected
+                        ? "bg-white text-[#0E0E0E] border-white"
+                        : "bg-[#121212] text-neutral-400 border-white/10 hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 5. Telegram Bot Status Banner */}
         <div className="bg-[#181818] rounded-[22px] p-3.5 border border-white/10 mb-4 flex items-center justify-between text-left">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-full bg-[#2AABEE]/20 flex items-center justify-center text-[#2AABEE]">

@@ -23,8 +23,12 @@ model User {
   timezone        String           @default("UTC")
   timezoneOffset  Int              @default(0)
   lastReminderDate String?
-  snoozedUntil    DateTime?
-  streakDays      Int              @default(0)
+  snoozedUntil     DateTime?
+  digestFrequency  String           @default("3x_week") // "off" | "3x_week" | "weekly" | "daily"
+  digestMode       String           @default("both") // "both" | "active" | "discover"
+  lastDigestDate   String?
+  lastDigestSource String? // "active" | "discover"
+  streakDays       Int              @default(0)
   lastReadAt      DateTime?
   activeBookId    String?
   createdAt       DateTime         @default(now())
@@ -142,5 +146,18 @@ model Feedback {
   message    String
   source     String   @default("telegram") // "telegram" | "webapp"
   createdAt  DateTime @default(now())
+}
+
+// 9. DigestLog: Tracks sent Book Spark digests for atomic dedup and book rotation
+model DigestLog {
+  id         String   @id @default(uuid())
+  channel    String   // "group" | "dm"
+  targetId   String   // Telegram group chat ID or User.id
+  bookId     String
+  sourceType String   // "active" | "discover"
+  digestDate String   // YYYY-MM-DD
+  createdAt  DateTime @default(now())
+
+  @@unique([channel, targetId, digestDate])
 }
 

@@ -29,6 +29,7 @@ import {
   trackCustomBook,
   logReadingSession,
   fetchBooks,
+  fetchBookById,
   setFocusBook,
   pauseReadingBook,
   toggleActionItem,
@@ -44,6 +45,8 @@ export default function App() {
   const [pauseCandidateBook, setPauseCandidateBook] = useState<Book | null>(null);
   const [dailyTarget, setDailyTarget] = useState<number>(15);
   const [reminderTime, setReminderTime] = useState<string>("20:30");
+  const [digestFrequency, setDigestFrequency] = useState<"off" | "3x_week" | "weekly" | "daily">("3x_week");
+  const [digestMode, setDigestMode] = useState<"both" | "active" | "discover">("both");
   const [savedBookIds, setSavedBookIds] = useState<string[]>([]);
   const [savedBooks, setSavedBooks] = useState<Book[]>([]);
   const [finishedBookIds, setFinishedBookIds] = useState<string[]>([]);
@@ -100,11 +103,12 @@ export default function App() {
   useEffect(() => {
     async function initUser() {
       try {
-        // 1. Check URL deep-link parameters from Telegram Bot buttons
+        // 1. Check URL & Telegram start_param deep-link parameters
         let urlGoals: string[] = [];
         let urlTab: NavTab | null = null;
         let urlAction: string | null = null;
         let urlTargetMinutes: number | null = null;
+        let urlBookId: string | null = null;
         if (typeof window !== "undefined") {
           try {
             const params = new URLSearchParams(window.location.search);
@@ -132,6 +136,26 @@ export default function App() {
             if (Number.isFinite(targetParam) && targetParam >= 1 && targetParam <= 240) {
               urlTargetMinutes = targetParam;
             }
+            const bookParam = params.get("book")?.trim();
+            if (bookParam && /^[a-zA-Z0-9._-]{1,128}$/.test(bookParam)) {
+              urlBookId = bookParam;
+            }
+
+            // Support Telegram Mini App start_param (from t.me/bot/app?startapp=book_<id>)
+            let startParam =
+              (window as any).Telegram?.WebApp?.initDataUnsafe?.start_param || "";
+            if (!startParam && window.location.hash) {
+              const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+              startParam = hashParams.get("tgWebAppStartParam") || "";
+            }
+            if (startParam === "discover" && !urlTab) {
+              urlTab = "discover";
+            } else if (startParam.startsWith("book_") && !urlBookId) {
+              const candidate = startParam.slice(5);
+              if (/^[a-zA-Z0-9._-]{1,128}$/.test(candidate)) {
+                urlBookId = candidate;
+              }
+            }
           } catch (e) {
             // ignore
           }
@@ -144,6 +168,8 @@ export default function App() {
           if (sync.user) {
             setDailyTarget(sync.user.dailyTarget ?? 15);
             setReminderTime(sync.user.reminderTime ?? "20:30");
+            if (sync.user.digestFrequency) setDigestFrequency(sync.user.digestFrequency);
+            if (sync.user.digestMode) setDigestMode(sync.user.digestMode);
             setStreakDays(sync.user.streakDays ?? 0);
             if (sync.user.flameState) {
               setFlameState(sync.user.flameState);
@@ -226,8 +252,16 @@ export default function App() {
           }
         }
 
-        // Apply Telegram reminder button deep-link actions once hydrated
-        if (hasActiveBook && urlAction === "timer") {
+        // Apply Telegram reminder / Book Spark deep-link actions once hydrated
+        if (urlBookId) {
+          setHasCompletedOnboarding(true);
+          const deepBook = await fetchBookById(urlBookId);
+          if (deepBook) {
+            setDetailsBook(deepBook);
+          } else {
+            setCurrentTab("discover");
+          }
+        } else if (hasActiveBook && urlAction === "timer") {
           if (urlTargetMinutes !== null) {
             setTimerTargetOverride(urlTargetMinutes);
           }
@@ -803,6 +837,16 @@ export default function App() {
               onUpdateReminderTime={(time) => {
                 setReminderTime(time);
                 saveUserSettings({ reminderTime: time });
+              }}
+              digestFrequency={digestFrequency}
+              onUpdateDigestFrequency={(freq) => {
+                setDigestFrequency(freq);
+                saveUserSettings({ digestFrequency: freq });
+              }}
+              digestMode={digestMode}
+              onUpdateDigestMode={(mode) => {
+                setDigestMode(mode);
+                saveUserSettings({ digestMode: mode });
               }}
             />
 

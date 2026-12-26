@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { validateTelegramInitData } from "@/lib/telegram/auth";
 import {
+  ALLOWED_DIGEST_FREQUENCIES,
+  ALLOWED_DIGEST_MODES,
   ALLOWED_GOAL_IDS,
   isValidReminderTime,
   isValidTimeZone,
@@ -21,7 +23,15 @@ export async function POST(req: Request) {
 
     const telegramId = String(tgUser.id);
     const body = await req.json();
-    const { dailyTarget, reminderTime, selectedGoalIds, timezone, timezoneOffset } = body;
+    const {
+      dailyTarget,
+      reminderTime,
+      selectedGoalIds,
+      timezone,
+      timezoneOffset,
+      digestFrequency,
+      digestMode,
+    } = body;
 
     const user = await prisma.user.findUnique({
       where: { telegramId },
@@ -40,6 +50,14 @@ export async function POST(req: Request) {
     const safeTimezone = isValidTimeZone(timezone) ? timezone.trim() : undefined;
     const safeOffset =
       timezoneOffset !== undefined ? parseBoundedInt(timezoneOffset, -840, 840) : null;
+    const safeDigestFrequency =
+      typeof digestFrequency === "string" && ALLOWED_DIGEST_FREQUENCIES.has(digestFrequency)
+        ? digestFrequency
+        : undefined;
+    const safeDigestMode =
+      typeof digestMode === "string" && ALLOWED_DIGEST_MODES.has(digestMode)
+        ? digestMode
+        : undefined;
 
     await prisma.user.update({
       where: { id: user.id },
@@ -48,6 +66,8 @@ export async function POST(req: Request) {
         reminderTime: safeReminderTime,
         timezone: safeTimezone,
         timezoneOffset: safeOffset ?? undefined,
+        digestFrequency: safeDigestFrequency,
+        digestMode: safeDigestMode,
         ...(safeReminderTime ? { snoozedUntil: null } : {}),
       },
     });
