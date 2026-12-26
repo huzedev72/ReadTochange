@@ -1,7 +1,6 @@
 import { Bot, InputFile } from "grammy";
 import { prisma } from "@/lib/db";
 import { GOAL_SEARCH_KEYWORDS } from "@/lib/books/search";
-import { generateBookCoverSticker } from "./book_sticker";
 import { escapeHtml } from "@/lib/validation";
 
 export type DigestFrequency = "off" | "3x_week" | "weekly" | "daily";
@@ -362,8 +361,9 @@ async function sendBookSparkMessage(
     reply_markup,
   });
 
-  // Optionally send the transparent book cover sticker inside the same flow
+  // Optionally send the transparent book cover sticker inside the same flow (lazy-loaded to avoid native module bundling at build time)
   try {
+    const { generateBookCoverSticker } = await import("./book_sticker");
     const stickerBuf = await generateBookCoverSticker({
       bookId: book.id,
       title: book.title,
