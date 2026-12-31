@@ -8,15 +8,89 @@ export interface StoryDraftInput {
 export interface StoryDraftResult {
   ok: boolean;
   content?: string;
+  modelUsed?: string;
   error?: string;
 }
 
 const MAX_STORY_CHARS = 3600;
 
+async function discoverFlashModel(apiKey: string): Promise<string | null> {
+  try {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+      headers: { "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const models: any[] = Array.isArray(data?.models) ? data.models : [];
+    const usable = models.filter(
+      (m) =>
+        typeof m?.name === "string" &&
+        Array.isArray(m?.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes("generateContent")
+    );
+    const preferred =
+      usable.find((m) => m.name.includes("flash") && !m.name.includes("thinking") && !m.name.includes("image") && !m.name.includes("audio")) ||
+      usable.find((m) => m.name.includes("flash")) ||
+      usable[0];
+    return preferred ? String(preferred.name).replace(/^models\//, "") : null;
+  } catch {
+    return null;
+  }
+}
+
+async function callGeminiModel(
+  apiKey: string,
+  model: string,
+  prompt: string
+): Promise<{ ok: boolean; status: number; text?: string; error?: string }> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent`;
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.75,
+        maxOutputTokens: 1500,
+      },
+    }),
+    signal: AbortSignal.timeout(25000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    return {
+      ok: false,
+      status: res.status,
+      error: `Gemini API returned ${res.status} (${model}): ${errText.slice(0, 140)}`,
+    };
+  }
+
+  const data = await res.json();
+  const rawText: string =
+    data?.candidates?.[0]?.content?.parts
+      ?.map((p: any) => (typeof p?.text === "string" ? p.text : ""))
+      .join("")
+      .trim() || "";
+
+  if (!rawText || rawText.length < 100) {
+    return { ok: false, status: 500, error: "AI returned an empty or too-short draft." };
+  }
+
+  return { ok: true, status: 200, text: rawText };
+}
+
 /**
  * Generates a warm, story-driven reading summary draft using Google Gemini API.
  * Requires GEMINI_API_KEY in environment variables.
- * Never fabricates fake quotes from the book and never includes external links or promos.
+ * Automatically falls back across current Flash models (and discovers one via ListModels on 404).
  */
 export async function draftStoryWithGemini(input: StoryDraftInput): Promise<StoryDraftResult> {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
@@ -47,42 +121,58 @@ export async function draftStoryWithGemini(input: StoryDraftInput): Promise<Stor
     .filter(Boolean)
     .join("\n");
 
-  const model = process.env.GEMINI_MODEL || "gemini-2.0-flash";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const candidates = Array.from(
+    new Set(
+      [
+        (process.env.GEMINI_MODEL || "").trim(),
+        "gemini-flash-latest",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+      ].filter(Boolean)
+    )
+  );
 
   try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.75,
-          maxOutputTokens: 1200,
-        },
-      }),
-      signal: AbortSignal.timeout(25000),
-    });
+    let lastError = "No compatible Gemini Flash model responded.";
+    let allNotFound = true;
+    let chosenModel = "";
+    let rawText = "";
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      return {
-        ok: false,
-        error: `Gemini API returned ${res.status}: ${errText.slice(0, 120)}`,
-      };
+    for (const model of candidates) {
+      const attempt = await callGeminiModel(apiKey, model, prompt);
+      if (attempt.ok && attempt.text) {
+        chosenModel = model;
+        rawText = attempt.text;
+        allNotFound = false;
+        break;
+      }
+      lastError = attempt.error || lastError;
+      if (attempt.status !== 404) {
+        allNotFound = false;
+        // Stop early on auth/quota/bad-key errors instead of retrying more models
+        if (attempt.status === 401 || attempt.status === 403 || attempt.status === 429) {
+          return { ok: false, error: lastError };
+        }
+      }
     }
 
-    const data = await res.json();
-    const rawText: string =
-      data?.candidates?.[0]?.content?.parts
-        ?.map((p: any) => (typeof p?.text === "string" ? p.text : ""))
-        .join("")
-        .trim() || "";
+    // Dynamic discovery fallback if every static candidate returned 404
+    if (!rawText && allNotFound) {
+      const discovered = await discoverFlashModel(apiKey);
+      if (discovered && !candidates.includes(discovered)) {
+        const attempt = await callGeminiModel(apiKey, discovered, prompt);
+        if (attempt.ok && attempt.text) {
+          chosenModel = discovered;
+          rawText = attempt.text;
+        } else {
+          lastError = attempt.error || lastError;
+        }
+      }
+    }
 
-    if (!rawText || rawText.length < 100) {
-      return { ok: false, error: "AI returned an empty or too-short draft." };
+    if (!rawText) {
+      return { ok: false, error: lastError };
     }
 
     // Strip stray markdown formatting and enforce Telegram-safe length
@@ -96,11 +186,14 @@ export async function draftStoryWithGemini(input: StoryDraftInput): Promise<Stor
     const finalContent =
       cleaned.length <= MAX_STORY_CHARS
         ? cleaned
-        : cleaned.slice(0, cleaned.lastIndexOf("\n\n", MAX_STORY_CHARS) > 1000
-            ? cleaned.lastIndexOf("\n\n", MAX_STORY_CHARS)
-            : MAX_STORY_CHARS - 1) + "…";
+        : cleaned.slice(
+            0,
+            cleaned.lastIndexOf("\n\n", MAX_STORY_CHARS) > 1000
+              ? cleaned.lastIndexOf("\n\n", MAX_STORY_CHARS)
+              : MAX_STORY_CHARS - 1
+          ) + "…";
 
-    return { ok: true, content: finalContent };
+    return { ok: true, content: finalContent, modelUsed: chosenModel };
   } catch (err: any) {
     return {
       ok: false,
