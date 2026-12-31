@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { bot, getAppUrl } from "@/lib/telegram/bot";
 import { sendMascotSticker } from "@/lib/telegram/stickers";
-import { dispatchGroupDigest, dispatchUserDigestIfDue } from "@/lib/telegram/digest";
+import { dispatchAllGroupDigests, dispatchUserDigestIfDue } from "@/lib/telegram/digest";
 import { escapeHtml, safeEqual } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
@@ -292,18 +292,21 @@ export async function GET(req: Request) {
       }
     }
 
-    // Dispatch Community Group Book Spark Digest (3x/week Mon/Wed/Fri around DIGEST_UTC_HOUR, atomic dedup)
-    let groupDigestSent = false;
-    let groupDigestReason: string | undefined;
+    // Dispatch storytelling / Book Spark digest to ALL active registered Telegram groups (atomic dedup per group)
+    let groupsPosted = 0;
+    let groupsSkipped = 0;
+    let groupErrors = 0;
     if (!targetTelegramId) {
       try {
-        const groupRes = await dispatchGroupDigest(bot, now, appUrl, false);
-        groupDigestSent = groupRes.sent;
-        groupDigestReason = groupRes.reason;
+        const groupRes = await dispatchAllGroupDigests(bot, now, appUrl, false);
+        groupsPosted = groupRes.sentCount;
+        groupsSkipped = groupRes.skippedCount;
+        groupErrors = groupRes.errorCount;
+        errorCount += groupRes.errorCount;
       } catch (groupErr: any) {
         errorCount++;
-        groupDigestReason = groupErr?.message || "group_digest_error";
-        console.error("Failed to dispatch group digest:", groupErr);
+        groupErrors++;
+        console.error("Failed to dispatch group digests:", groupErr);
       }
     }
 
@@ -311,8 +314,9 @@ export async function GET(req: Request) {
       success: true,
       remindersSent: sentCount,
       userDigestsSent,
-      groupDigestSent,
-      ...(groupDigestReason ? { groupDigestReason } : {}),
+      groupsPosted,
+      groupsSkipped,
+      groupErrors,
       skippedCount,
       errorCount,
       nowUtc: now.toISOString(),

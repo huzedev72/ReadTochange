@@ -148,16 +148,48 @@ model Feedback {
   createdAt  DateTime @default(now())
 }
 
-// 9. DigestLog: Tracks sent Book Spark digests for atomic dedup and book rotation
+// 9. DigestLog: Tracks sent Book Spark / Story digests for atomic dedup and rotation
 model DigestLog {
-  id         String   @id @default(uuid())
-  channel    String   // "group" | "dm"
-  targetId   String   // Telegram group chat ID or User.id
-  bookId     String
-  sourceType String   // "active" | "discover"
-  digestDate String   // YYYY-MM-DD
-  createdAt  DateTime @default(now())
+  id          String   @id @default(uuid())
+  channel     String   // "group" | "dm"
+  targetId    String   // Telegram group chat ID or User.id
+  bookId      String
+  storyPostId String?
+  sourceType  String   // "active" | "discover" | "story"
+  digestDate  String   // YYYY-MM-DD
+  createdAt   DateTime @default(now())
 
   @@unique([channel, targetId, digestDate])
+}
+
+// 10. CommunityGroup: Auto-registered Telegram groups where the bot is added
+model CommunityGroup {
+  id                String   @id @default(uuid())
+  chatId            String   @unique
+  title             String
+  type              String   @default("group") // "group" | "supergroup" | "channel"
+  isActive          Boolean  @default(true)
+  digestFrequency   String   @default("3x_week") // "off" | "weekly" | "3x_week" | "daily"
+  digestUtcHour     Int      @default(14)
+  lastDigestDate    String?
+  addedByTelegramId String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+// 11. StoryPost: Hybrid storytelling summary queue (manual curated + AI drafts)
+model StoryPost {
+  id                  String    @id @default(uuid())
+  bookId              String?
+  title               String
+  author              String
+  content             String
+  status              String    @default("APPROVED") // "DRAFT" | "APPROVED" | "ARCHIVED"
+  source              String    @default("manual")   // "manual" | "ai_draft"
+  createdByTelegramId String?
+  timesPosted         Int       @default(0)
+  lastPostedAt        DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
 }
 

@@ -344,7 +344,133 @@ export async function pickDigestBookForUser(user: {
   return null;
 }
 
-async function sendBookSparkMessage(
+export interface DigestStory {
+  id: string;
+  bookId: string | null;
+  title: string;
+  author: string;
+  content: string;
+  status: string;
+  source: string;
+  timesPosted: number;
+  lastPostedAt: Date | null;
+}
+
+const TELEGRAM_TEXT_SAFE_LIMIT = 4000;
+
+export function formatStoryPostHtml(
+  story: { title: string; author: string; content: string },
+  opts: { isGroup: boolean }
+): string {
+  const header = opts.isGroup
+    ? `📚 <b>ReadToChange · Book Story</b>\n<b>${escapeHtml(story.title)}</b> — <i>${escapeHtml(story.author)}</i>`
+    : `📖 <b>Book Story</b>\n<b>${escapeHtml(story.title)}</b> — <i>${escapeHtml(story.author)}</i>`;
+  const footer = opts.isGroup
+    ? `\n\n💬 <i>Read more and track your daily reading inside ReadToChange.</i>`
+    : `\n\n<i>Tap below to explore this book inside ReadToChange.</i>`;
+
+  const overhead = header.length + footer.length + 4;
+  const maxBody = Math.max(200, TELEGRAM_TEXT_SAFE_LIMIT - overhead);
+  const escapedBody = escapeHtml(story.content.trim());
+  const body =
+    escapedBody.length <= maxBody
+      ? escapedBody
+      : escapedBody.slice(0, maxBody - 1).trimEnd() + "…";
+
+  return `${header}\n\n${body}${footer}`;
+}
+
+export function buildStoryReplyMarkup(bookId: string | null, isGroup: boolean, appUrl: string) {
+  if (isGroup) {
+    if (bookId) {
+      return {
+        inline_keyboard: [
+          [{ text: "Open in ReadToChange 📖", url: getGroupBookDeepLink(bookId) }],
+          [{ text: "Discover more books →", url: getGroupDiscoverDeepLink() }],
+        ],
+      };
+    }
+    return {
+      inline_keyboard: [
+        [{ text: "Open ReadToChange →", url: getGroupDiscoverDeepLink() }],
+      ],
+    };
+  }
+
+  const makeBtn = (text: string, url: string) =>
+    url.startsWith("https://") && !url.includes("t.me")
+      ? { text, web_app: { url } }
+      : { text, url };
+
+  if (bookId) {
+    return {
+      inline_keyboard: [
+        [makeBtn("Open in ReadToChange 📖", `${appUrl}?book=${encodeURIComponent(bookId)}`)],
+        [makeBtn("Discover more →", `${appUrl}?tab=discover`)],
+      ],
+    };
+  }
+  return {
+    inline_keyboard: [[makeBtn("Open ReadToChange →", `${appUrl}?tab=discover`)]],
+  };
+}
+
+/**
+ * Picks an APPROVED StoryPost not yet sent to this target (or oldest sent if all cycled).
+ */
+export async function pickApprovedStoryForTarget(
+  channel: "group" | "dm",
+  targetId: string
+): Promise<DigestStory | null> {
+  const approved = await prisma.storyPost.findMany({
+    where: { status: "APPROVED" },
+    orderBy: [{ lastPostedAt: "asc" }, { createdAt: "desc" }],
+    take: 50,
+    select: {
+      id: true,
+      bookId: true,
+      title: true,
+      author: true,
+      content: true,
+      status: true,
+      source: true,
+      timesPosted: true,
+      lastPostedAt: true,
+    },
+  });
+  if (approved.length === 0) return null;
+
+  const recentLogs = await prisma.digestLog.findMany({
+    where: { channel, targetId, storyPostId: { not: null } },
+    orderBy: { createdAt: "desc" },
+    take: 30,
+    select: { storyPostId: true },
+  });
+  const recentIds = new Set(
+    recentLogs.map((l) => l.storyPostId).filter((id): id is string => Boolean(id))
+  );
+
+  const unseen = approved.filter((s) => !recentIds.has(s.id));
+  return unseen.length > 0 ? unseen[0] : approved[0];
+}
+
+export async function sendStoryMessage(
+  bot: Bot,
+  chatId: string,
+  story: DigestStory,
+  opts: { isGroup: boolean; appUrl: string }
+) {
+  const html = formatStoryPostHtml(story, { isGroup: opts.isGroup });
+  const reply_markup = buildStoryReplyMarkup(story.bookId, opts.isGroup, opts.appUrl);
+
+  await bot.api.sendMessage(chatId, html, {
+    parse_mode: "HTML",
+    reply_markup,
+    link_preview_options: { is_disabled: true },
+  });
+}
+
+export async function sendBookSparkMessage(
   bot: Bot,
   chatId: string,
   book: DigestBook,
@@ -377,38 +503,49 @@ async function sendBookSparkMessage(
   }
 }
 
-export async function dispatchGroupDigest(
+export interface GroupPostResult {
+  chatId: string;
+  sent: boolean;
+  reason?: string;
+  title?: string;
+  type?: "story" | "spark";
+}
+
+async function postDigestToSingleGroup(
   bot: Bot,
+  group: { id?: string; chatId: string; digestFrequency: string; digestUtcHour: number },
   now: Date,
   appUrl: string,
-  force = false
-): Promise<{ sent: boolean; reason?: string; bookTitle?: string }> {
-  const groupId = getCommunityGroupId();
-  if (!groupId) {
-    return { sent: false, reason: "COMMUNITY_GROUP_ID not configured" };
-  }
-
+  force: boolean
+): Promise<GroupPostResult> {
   const { dateStr, timeStr } = getLocalDateAndTime(now, "UTC");
-  const targetHour = parseInt(process.env.DIGEST_UTC_HOUR || "14", 10);
-  const safeTargetHour = Number.isFinite(targetHour) && targetHour >= 0 && targetHour <= 23 ? targetHour : 14;
+  const targetHour =
+    Number.isFinite(group.digestUtcHour) && group.digestUtcHour >= 0 && group.digestUtcHour <= 23
+      ? group.digestUtcHour
+      : 14;
 
   if (!force) {
-    if (!isDigestDay(dateStr, "3x_week")) {
-      return { sent: false, reason: "not_digest_day" };
+    if (!isDigestDay(dateStr, group.digestFrequency)) {
+      return { chatId: group.chatId, sent: false, reason: "not_digest_day" };
     }
     const [curH, curM] = timeStr.split(":").map(Number);
     const curMin = (curH || 0) * 60 + (curM || 0);
-    const targetMin = safeTargetHour * 60;
+    const targetMin = targetHour * 60;
     const diff = Math.min(Math.abs(curMin - targetMin), 1440 - Math.abs(curMin - targetMin));
     if (diff > 20) {
-      return { sent: false, reason: "outside_window" };
+      return { chatId: group.chatId, sent: false, reason: "outside_window" };
     }
   }
 
-  const book = await pickDigestBookForGroup();
-  if (!book) {
-    return { sent: false, reason: "no_books_available" };
+  // Prefer approved storytelling post; fall back to Book Spark catalog summary
+  const story = await pickApprovedStoryForTarget("group", group.chatId);
+  const book = story ? null : await pickDigestBookForGroup();
+  if (!story && !book) {
+    return { chatId: group.chatId, sent: false, reason: "no_content_available" };
   }
+
+  const logBookId = story ? story.bookId || `story:${story.id}` : book!.id;
+  const logSourceType = story ? "story" : "discover";
 
   // Atomic dedup via DigestLog unique constraint (channel, targetId, digestDate)
   if (!force) {
@@ -416,25 +553,74 @@ export async function dispatchGroupDigest(
       await prisma.digestLog.create({
         data: {
           channel: "group",
-          targetId: groupId,
-          bookId: book.id,
-          sourceType: "discover",
+          targetId: group.chatId,
+          bookId: logBookId,
+          storyPostId: story ? story.id : null,
+          sourceType: logSourceType,
           digestDate: dateStr,
         },
       });
     } catch (err: any) {
       if (err?.code === "P2002") {
-        return { sent: false, reason: "already_posted_today" };
+        return { chatId: group.chatId, sent: false, reason: "already_posted_today" };
       }
       throw err;
     }
   }
 
-  await sendBookSparkMessage(bot, groupId, book, {
-    isGroup: true,
-    sourceType: "discover",
-    appUrl,
-  });
+  try {
+    if (story) {
+      await sendStoryMessage(bot, group.chatId, story, { isGroup: true, appUrl });
+      await prisma.storyPost
+        .update({
+          where: { id: story.id },
+          data: {
+            timesPosted: { increment: 1 },
+            lastPostedAt: now,
+          },
+        })
+        .catch(() => {});
+    } else if (book) {
+      await sendBookSparkMessage(bot, group.chatId, book, {
+        isGroup: true,
+        sourceType: "discover",
+        appUrl,
+      });
+    }
+  } catch (sendErr: any) {
+    const errCode = sendErr?.error_code;
+    const migrateTo = sendErr?.parameters?.migrate_to_chat_id;
+    const desc = String(sendErr?.description || sendErr?.message || "");
+
+    if (group.id && migrateTo) {
+      await prisma.communityGroup
+        .update({
+          where: { id: group.id },
+          data: { chatId: String(migrateTo) },
+        })
+        .catch(() => {});
+    } else if (
+      group.id &&
+      (errCode === 403 || desc.toLowerCase().includes("chat not found") || desc.toLowerCase().includes("kicked"))
+    ) {
+      await prisma.communityGroup
+        .update({
+          where: { id: group.id },
+          data: { isActive: false },
+        })
+        .catch(() => {});
+    }
+    return { chatId: group.chatId, sent: false, reason: desc || "send_failed" };
+  }
+
+  if (group.id) {
+    await prisma.communityGroup
+      .update({
+        where: { id: group.id },
+        data: { lastDigestDate: dateStr },
+      })
+      .catch(() => {});
+  }
 
   if (force) {
     await prisma.digestLog
@@ -442,23 +628,123 @@ export async function dispatchGroupDigest(
         where: {
           channel_targetId_digestDate: {
             channel: "group",
-            targetId: groupId,
+            targetId: group.chatId,
             digestDate: dateStr,
           },
         },
-        update: { bookId: book.id },
+        update: {
+          bookId: logBookId,
+          storyPostId: story ? story.id : null,
+          sourceType: logSourceType,
+        },
         create: {
           channel: "group",
-          targetId: groupId,
-          bookId: book.id,
-          sourceType: "discover",
+          targetId: group.chatId,
+          bookId: logBookId,
+          storyPostId: story ? story.id : null,
+          sourceType: logSourceType,
           digestDate: dateStr,
         },
       })
       .catch(() => {});
   }
 
-  return { sent: true, bookTitle: book.title };
+  return {
+    chatId: group.chatId,
+    sent: true,
+    title: story ? story.title : book!.title,
+    type: story ? "story" : "spark",
+  };
+}
+
+/**
+ * Dispatches storytelling posts (or Book Spark fallback) to ALL active registered CommunityGroups.
+ */
+export async function dispatchAllGroupDigests(
+  bot: Bot,
+  now: Date,
+  appUrl: string,
+  force = false,
+  targetChatId?: string
+): Promise<{
+  sentCount: number;
+  skippedCount: number;
+  errorCount: number;
+  results: GroupPostResult[];
+}> {
+  const defaultHourRaw = parseInt(process.env.DIGEST_UTC_HOUR || "14", 10);
+  const defaultHour =
+    Number.isFinite(defaultHourRaw) && defaultHourRaw >= 0 && defaultHourRaw <= 23
+      ? defaultHourRaw
+      : 14;
+
+  const groups = await prisma.communityGroup.findMany({
+    where: {
+      ...(targetChatId ? { chatId: targetChatId } : { isActive: true, digestFrequency: { not: "off" } }),
+    },
+  });
+
+  const targets: Array<{ id?: string; chatId: string; digestFrequency: string; digestUtcHour: number }> =
+    groups.map((g) => ({
+      id: g.id,
+      chatId: g.chatId,
+      digestFrequency: g.digestFrequency,
+      digestUtcHour: g.digestUtcHour,
+    }));
+
+  // Backward-compatible fallback if COMMUNITY_GROUP_ID env var is set and not yet in CommunityGroup table
+  const envGroupId = getCommunityGroupId();
+  if (!targetChatId && envGroupId && !targets.some((t) => t.chatId === envGroupId)) {
+    targets.push({
+      chatId: envGroupId,
+      digestFrequency: "3x_week",
+      digestUtcHour: defaultHour,
+    });
+  }
+
+  let sentCount = 0;
+  let skippedCount = 0;
+  let errorCount = 0;
+  const results: GroupPostResult[] = [];
+
+  for (let i = 0; i < targets.length; i++) {
+    const res = await postDigestToSingleGroup(bot, targets[i], now, appUrl, force);
+    results.push(res);
+    if (res.sent) sentCount++;
+    else if (
+      res.reason === "not_digest_day" ||
+      res.reason === "outside_window" ||
+      res.reason === "already_posted_today"
+    ) {
+      skippedCount++;
+    } else {
+      errorCount++;
+    }
+
+    // Gentle pacing between groups for Telegram rate limits
+    if (i < targets.length - 1) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  }
+
+  return { sentCount, skippedCount, errorCount, results };
+}
+
+export async function dispatchGroupDigest(
+  bot: Bot,
+  now: Date,
+  appUrl: string,
+  force = false
+): Promise<{ sent: boolean; reason?: string; bookTitle?: string; sentCount?: number }> {
+  const res = await dispatchAllGroupDigests(bot, now, appUrl, force);
+  const firstSent = res.results.find((r) => r.sent);
+  const firstFail = res.results.find((r) => !r.sent);
+  return {
+    sent: res.sentCount > 0,
+    sentCount: res.sentCount,
+    bookTitle: firstSent?.title,
+    reason: res.sentCount > 0 ? undefined : firstFail?.reason || "no_active_groups",
+  };
 }
 
 export async function dispatchUserDigestIfDue(
@@ -498,7 +784,16 @@ export async function dispatchUserDigestIfDue(
   if (diff > 20) return false;
 
   const picked = await pickDigestBookForUser(user);
-  if (!picked) return false;
+  // If user is on a "discover" turn (or has no active book), prefer an approved storytelling post!
+  const story =
+    !picked || picked.sourceType === "discover"
+      ? await pickApprovedStoryForTarget("dm", user.id)
+      : null;
+
+  if (!story && !picked) return false;
+
+  const chosenSourceType: DigestSourceType = story ? "discover" : picked!.sourceType;
+  const chosenBookId = story ? story.bookId || `story:${story.id}` : picked!.book.id;
 
   // Atomic claim BEFORE sending to Telegram
   const claim = await prisma.user.updateMany({
@@ -508,16 +803,23 @@ export async function dispatchUserDigestIfDue(
     },
     data: {
       lastDigestDate: dateStr,
-      lastDigestSource: picked.sourceType,
+      lastDigestSource: chosenSourceType,
     },
   });
   if (claim.count === 0) return false;
 
-  await sendBookSparkMessage(bot, user.telegramId, picked.book, {
-    isGroup: false,
-    sourceType: picked.sourceType,
-    appUrl,
-  });
+  if (story) {
+    await sendStoryMessage(bot, user.telegramId, story, {
+      isGroup: false,
+      appUrl,
+    });
+  } else {
+    await sendBookSparkMessage(bot, user.telegramId, picked!.book, {
+      isGroup: false,
+      sourceType: picked!.sourceType,
+      appUrl,
+    });
+  }
 
   // Record in DigestLog for rotation (ignore unique conflict if already logged)
   await prisma.digestLog
@@ -525,8 +827,9 @@ export async function dispatchUserDigestIfDue(
       data: {
         channel: "dm",
         targetId: user.id,
-        bookId: picked.book.id,
-        sourceType: picked.sourceType,
+        bookId: chosenBookId,
+        storyPostId: story ? story.id : null,
+        sourceType: story ? "story" : chosenSourceType,
         digestDate: dateStr,
       },
     })
@@ -534,5 +837,3 @@ export async function dispatchUserDigestIfDue(
 
   return true;
 }
-
-export { sendBookSparkMessage };

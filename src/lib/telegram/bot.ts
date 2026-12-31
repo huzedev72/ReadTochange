@@ -4,12 +4,16 @@ import { sendMascotSticker } from "./stickers";
 import { evaluateUserStreak } from "@/lib/streak";
 import { escapeHtml, isValidBookId, isValidReminderTime } from "@/lib/validation";
 import {
-  dispatchGroupDigest,
+  buildStoryReplyMarkup,
+  dispatchAllGroupDigests,
   formatBookSparkHtml,
+  formatStoryPostHtml,
+  pickApprovedStoryForTarget,
   pickDigestBookForGroup,
   pickDigestBookForUser,
   sendBookSparkMessage,
 } from "./digest";
+import { draftStoryWithGemini } from "./story_ai";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 
@@ -86,7 +90,199 @@ export function buildGoalKeyboard(selectedGoalIds: string[], appUrl: string): In
   return kb;
 }
 
+async function isGroupAdminOrFounder(ctx: any): Promise<boolean> {
+  const senderId = String(ctx.from?.id || "");
+  const adminId = getAdminTelegramId();
+  if (adminId && senderId === adminId) return true;
+  if (!ctx.chat || ctx.chat.type === "private") return false;
+  try {
+    const member = await ctx.api.getChatMember(ctx.chat.id, ctx.from.id);
+    return member.status === "creator" || member.status === "administrator";
+  } catch {
+    return false;
+  }
+}
+
 if (bot) {
+  // Auto-register Telegram groups when the bot is added, and deactivate when removed
+  bot.on("my_chat_member", async (ctx) => {
+    const chat = ctx.myChatMember.chat;
+    if (chat.type !== "group" && chat.type !== "supergroup") return;
+
+    const newStatus = ctx.myChatMember.new_chat_member.status;
+    const oldStatus = ctx.myChatMember.old_chat_member.status;
+    const chatId = String(chat.id);
+    const title = (chat as any).title || "Community Group";
+    const addedBy = ctx.from?.id ? String(ctx.from.id) : null;
+
+    const isNowInGroup = newStatus === "member" || newStatus === "administrator";
+    const wasInGroup = oldStatus === "member" || oldStatus === "administrator";
+
+    try {
+      if (isNowInGroup) {
+        const defaultHourRaw = parseInt(process.env.DIGEST_UTC_HOUR || "14", 10);
+        const defaultHour =
+          Number.isFinite(defaultHourRaw) && defaultHourRaw >= 0 && defaultHourRaw <= 23
+            ? defaultHourRaw
+            : 14;
+
+        await prisma.communityGroup.upsert({
+          where: { chatId },
+          update: { title, type: chat.type, isActive: true },
+          create: {
+            chatId,
+            title,
+            type: chat.type,
+            isActive: true,
+            digestFrequency: "3x_week",
+            digestUtcHour: defaultHour,
+            addedByTelegramId: addedBy,
+          },
+        });
+
+        if (!wasInGroup) {
+          const kb = new InlineKeyboard().url(
+            "Open ReadToChange →",
+            `https://t.me/${(process.env.TELEGRAM_BOT_USERNAME || "Read_To_changebot").replace(/^@/, "")}?start=discover`
+          );
+          await ctx.reply(
+            `👋 <b>Thanks for adding ReadToChange!</b>\n\n` +
+              `I'll share a thoughtful Book Story here every <b>Mon / Wed / Fri</b> (around ${defaultHour}:00 UTC) with a button to explore inside the ReadToChange Mini App.\n\n` +
+              `<i>Group admins can control the schedule anytime:</i>\n` +
+              `/group_schedule · /group_pause · /group_resume`,
+            { parse_mode: "HTML", reply_markup: kb }
+          );
+        }
+      } else if (newStatus === "left" || newStatus === "kicked") {
+        await prisma.communityGroup.updateMany({
+          where: { chatId },
+          data: { isActive: false },
+        });
+      }
+    } catch (e) {
+      console.error("my_chat_member handler error:", e);
+    }
+  });
+
+  // Group Admin Commands (for managing per-group Book Story schedule)
+  bot.command("group_enable", async (ctx) => {
+    if (!ctx.chat || (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup")) {
+      return ctx.reply("Run this command inside a Telegram group to enable Book Stories there.");
+    }
+    if (!(await isGroupAdminOrFounder(ctx))) {
+      return ctx.reply("🔒 Only group admins can change Book Story settings.");
+    }
+    const defaultHourRaw = parseInt(process.env.DIGEST_UTC_HOUR || "14", 10);
+    const defaultHour =
+      Number.isFinite(defaultHourRaw) && defaultHourRaw >= 0 && defaultHourRaw <= 23
+        ? defaultHourRaw
+        : 14;
+    const chatId = String(ctx.chat.id);
+    const title = (ctx.chat as any).title || "Community Group";
+    try {
+      await prisma.communityGroup.upsert({
+        where: { chatId },
+        update: { title, type: ctx.chat.type, isActive: true, digestFrequency: "3x_week" },
+        create: {
+          chatId,
+          title,
+          type: ctx.chat.type,
+          isActive: true,
+          digestFrequency: "3x_week",
+          digestUtcHour: defaultHour,
+          addedByTelegramId: ctx.from?.id ? String(ctx.from.id) : null,
+        },
+      });
+      await ctx.reply(
+        `✅ <b>Book Stories enabled for ${escapeHtml(title)}!</b>\nSchedule: <b>Mon / Wed / Fri</b> around ${defaultHour}:00 UTC.`,
+        { parse_mode: "HTML" }
+      );
+    } catch (e) {
+      console.error("group_enable error:", e);
+      await ctx.reply("Could not enable this group right now.");
+    }
+  });
+
+  bot.command("group_pause", async (ctx) => {
+    if (!ctx.chat || (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup")) {
+      return ctx.reply("Run this command inside a Telegram group.");
+    }
+    if (!(await isGroupAdminOrFounder(ctx))) {
+      return ctx.reply("🔒 Only group admins can pause Book Stories.");
+    }
+    await prisma.communityGroup.updateMany({
+      where: { chatId: String(ctx.chat.id) },
+      data: { digestFrequency: "off" },
+    });
+    await ctx.reply("⏸ Book Stories paused for this group. Use /group_resume anytime to turn them back on.");
+  });
+
+  bot.command("group_resume", async (ctx) => {
+    if (!ctx.chat || (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup")) {
+      return ctx.reply("Run this command inside a Telegram group.");
+    }
+    if (!(await isGroupAdminOrFounder(ctx))) {
+      return ctx.reply("🔒 Only group admins can resume Book Stories.");
+    }
+    const chatId = String(ctx.chat.id);
+    const title = (ctx.chat as any).title || "Community Group";
+    await prisma.communityGroup.upsert({
+      where: { chatId },
+      update: { title, isActive: true, digestFrequency: "3x_week" },
+      create: { chatId, title, type: ctx.chat.type, isActive: true, digestFrequency: "3x_week" },
+    });
+    await ctx.reply("▶️ Book Stories resumed! Default schedule: <b>Mon / Wed / Fri</b>.", {
+      parse_mode: "HTML",
+    });
+  });
+
+  bot.command("group_schedule", async (ctx) => {
+    if (!ctx.chat || (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup")) {
+      return ctx.reply("Run this command inside a Telegram group.");
+    }
+    if (!(await isGroupAdminOrFounder(ctx))) {
+      return ctx.reply("🔒 Only group admins can change the schedule.");
+    }
+    const kb = new InlineKeyboard()
+      .text("3×/wk (Mon/Wed/Fri)", "grp_sched:3x_week")
+      .row()
+      .text("Weekly (Mon)", "grp_sched:weekly")
+      .text("Daily", "grp_sched:daily")
+      .row()
+      .text("Pause (Off)", "grp_sched:off");
+    await ctx.reply("🗓 <b>Choose how often ReadToChange posts a Book Story here:</b>", {
+      parse_mode: "HTML",
+      reply_markup: kb,
+    });
+  });
+
+  bot.callbackQuery(/^grp_sched:(3x_week|weekly|daily|off)$/, async (ctx) => {
+    if (!ctx.chat || (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup")) {
+      return ctx.answerCallbackQuery();
+    }
+    if (!(await isGroupAdminOrFounder(ctx))) {
+      return ctx.answerCallbackQuery({ text: "Only group admins can change this.", show_alert: true });
+    }
+    const freq = ctx.match[1];
+    const chatId = String(ctx.chat.id);
+    const title = (ctx.chat as any).title || "Community Group";
+    await prisma.communityGroup.upsert({
+      where: { chatId },
+      update: { title, isActive: true, digestFrequency: freq },
+      create: { chatId, title, type: ctx.chat.type, isActive: true, digestFrequency: freq },
+    });
+    const labels: Record<string, string> = {
+      "3x_week": "3× per week (Mon/Wed/Fri)",
+      weekly: "Weekly (Monday)",
+      daily: "Daily",
+      off: "Paused",
+    };
+    await ctx.answerCallbackQuery({ text: `Saved: ${labels[freq]}` });
+    await ctx.reply(`✅ Group Book Story schedule updated to: <b>${escapeHtml(labels[freq])}</b>`, {
+      parse_mode: "HTML",
+    });
+  });
+
   // Screen T1 · Welcome (/start)
   bot.command("start", async (ctx) => {
     const telegramId = String(ctx.from?.id);
@@ -744,7 +940,7 @@ if (bot) {
     }
   });
 
-  // /digest_preview - Admin preview of the Community Group Book Spark format
+  // /digest_preview - Admin preview of the next Story Post / Book Spark for groups
   bot.command("digest_preview", async (ctx) => {
     const senderId = String(ctx.from?.id || "");
     const adminId = getAdminTelegramId();
@@ -754,32 +950,42 @@ if (bot) {
     }
 
     try {
-      const book = await pickDigestBookForGroup();
-      if (!book) {
-        await ctx.reply("No high-quality catalog books found for a group digest.");
+      const appUrl = getAppUrl();
+      const story = await pickApprovedStoryForTarget("group", "preview");
+      if (story) {
+        await ctx.reply(`👀 <b>Next Approved Story Preview (not posted):</b>`, { parse_mode: "HTML" });
+        await ctx.reply(formatStoryPostHtml(story, { isGroup: true }), {
+          parse_mode: "HTML",
+          reply_markup: buildStoryReplyMarkup(story.bookId, true, appUrl),
+          link_preview_options: { is_disabled: true },
+        });
         return;
       }
-      const appUrl = getAppUrl();
+
+      const book = await pickDigestBookForGroup();
+      if (!book) {
+        await ctx.reply("No approved stories or high-quality catalog books found yet.");
+        return;
+      }
       const previewHtml =
-        `👀 <b>Group Preview (not posted):</b>\n\n` +
+        `👀 <b>Group Preview — Book Spark Fallback (not posted):</b>\n\n` +
         formatBookSparkHtml(book, { isGroup: true, sourceType: "discover" });
       await ctx.reply(previewHtml, { parse_mode: "HTML" });
       await ctx.reply(
-        `To send a live Book Spark to your community group right now, run /digest_post.\n` +
-          `<i>Automated schedule: Mon / Wed / Fri around ${escapeHtml(process.env.DIGEST_UTC_HOUR || "14")}:00 UTC.</i>`,
+        `<i>Tip: Use /add_story or /draft_story to queue a long-form storytelling post!</i>`,
         { parse_mode: "HTML" }
       );
-      void appUrl;
     } catch (e) {
       console.error("Error in /digest_preview:", e);
       await ctx.reply("Could not generate group preview.");
     }
   });
 
-  // /digest_post - Admin command to post a Book Spark to COMMUNITY_GROUP_ID immediately
+  // /digest_post - Admin command to post now to ALL active groups (or current group)
   bot.command("digest_post", async (ctx) => {
     const senderId = String(ctx.from?.id || "");
     const adminId = getAdminTelegramId();
+    const isInGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
     if (!adminId || senderId !== adminId) {
       await ctx.reply("🔒 This command is reserved for the founder/admin.");
       return;
@@ -787,13 +993,20 @@ if (bot) {
 
     try {
       const appUrl = getAppUrl();
-      const res = await dispatchGroupDigest(bot, new Date(), appUrl, true);
-      if (res.sent) {
-        await ctx.reply(`✅ Posted Book Spark for <b>${escapeHtml(res.bookTitle || "book")}</b> to your community group!`, {
-          parse_mode: "HTML",
-        });
+      const targetChatId = isInGroup ? String(ctx.chat.id) : undefined;
+      const res = await dispatchAllGroupDigests(bot, new Date(), appUrl, true, targetChatId);
+      if (res.sentCount > 0) {
+        const first = res.results.find((r) => r.sent);
+        await ctx.reply(
+          `✅ Posted <b>${escapeHtml(first?.type === "story" ? "Book Story" : "Book Spark")}</b> (<b>${escapeHtml(
+            first?.title || "digest"
+          )}</b>) to <b>${res.sentCount}</b> group(s).` +
+            (res.errorCount > 0 ? ` (${res.errorCount} failed)` : ""),
+          { parse_mode: "HTML" }
+        );
       } else {
-        await ctx.reply(`⚠️ Could not post digest: <code>${escapeHtml(res.reason || "unknown")}</code>`, {
+        const reason = res.results[0]?.reason || "no_active_groups";
+        await ctx.reply(`⚠️ Could not post digest: <code>${escapeHtml(reason)}</code>`, {
           parse_mode: "HTML",
         });
       }
@@ -803,6 +1016,249 @@ if (bot) {
         parse_mode: "HTML",
       });
     }
+  });
+
+  // /add_story - Admin command to queue a curated storytelling post directly as APPROVED
+  // Format:
+  // /add_story Book Title | Author | optional_book_id
+  // Full story body here...
+  bot.command("add_story", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    const fullText = ctx.message?.text || "";
+    const withoutCmd = fullText.replace(/^\/add_story(@\w+)?\s*/i, "");
+    const newlineIdx = withoutCmd.indexOf("\n");
+
+    if (newlineIdx === -1) {
+      return ctx.reply(
+        `✍️ <b>Add a Book Story</b>\n\n` +
+          `Send it in this format:\n` +
+          `<code>/add_story Book Title | Author\nYour story text here...</code>\n\n` +
+          `<i>Optional 3rd header field: catalog book ID for direct detail sheet linking:</i>\n` +
+          `<code>/add_story Atomic Habits | James Clear | atomic-habits\nYour story...</code>`,
+        { parse_mode: "HTML" }
+      );
+    }
+
+    const headerLine = withoutCmd.slice(0, newlineIdx).trim();
+    const content = withoutCmd.slice(newlineIdx + 1).trim();
+    const [rawTitle, rawAuthor, rawBookId] = headerLine.split("|").map((s) => s.trim());
+
+    if (!rawTitle || !rawAuthor) {
+      return ctx.reply("Please include both Title and Author separated by `|` on the first line.");
+    }
+    if (content.length < 80 || content.length > 3800) {
+      return ctx.reply(
+        `Story length must be between 80 and 3,800 characters (got ${content.length}).`
+      );
+    }
+
+    let linkedBookId: string | null = null;
+    if (rawBookId && isValidBookId(rawBookId)) {
+      const exists = await prisma.book.findUnique({ where: { id: rawBookId }, select: { id: true, isCustom: true } });
+      if (exists && !exists.isCustom) linkedBookId = exists.id;
+    } else {
+      const match = await prisma.book.findFirst({
+        where: { isCustom: false, title: { contains: rawTitle, mode: "insensitive" } },
+        select: { id: true },
+      });
+      if (match) linkedBookId = match.id;
+    }
+
+    const created = await prisma.storyPost.create({
+      data: {
+        title: rawTitle.slice(0, 200),
+        author: rawAuthor.slice(0, 150),
+        bookId: linkedBookId,
+        content,
+        status: "APPROVED",
+        source: "manual",
+        createdByTelegramId: senderId,
+      },
+    });
+
+    await ctx.reply(
+      `✅ <b>Story queued & approved!</b>\n` +
+        `Title: <b>${escapeHtml(created.title)}</b> — ${escapeHtml(created.author)}\n` +
+        `Linked book ID: <code>${escapeHtml(linkedBookId || "none (opens Discover)")}</code>\n` +
+        `Length: ${content.length} chars\n\n` +
+        `Run /digest_preview to inspect or /digest_post to send now.`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  // /draft_story - Admin command: generate a storytelling DRAFT with Gemini for review before posting
+  bot.command("draft_story", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    const query = (ctx.message?.text || "").replace(/^\/draft_story(@\w+)?/i, "").trim();
+    if (!query) {
+      return ctx.reply(
+        `Usage: <code>/draft_story Atomic Habits</code> (or a catalog book ID).\n` +
+          `Requires <code>GEMINI_API_KEY</code> in Vercel env vars.`,
+        { parse_mode: "HTML" }
+      );
+    }
+
+    await ctx.reply(`✨ Drafting a Book Story for <b>${escapeHtml(query)}</b>…`, { parse_mode: "HTML" });
+
+    try {
+      let book = isValidBookId(query)
+        ? await prisma.book.findUnique({ where: { id: query } })
+        : null;
+      if (!book) {
+        book = await prisma.book.findFirst({
+          where: { isCustom: false, title: { contains: query, mode: "insensitive" } },
+        });
+      }
+
+      const draftInput = book
+        ? {
+            title: book.title,
+            author: book.author,
+            category: book.growthCategory,
+            summary: book.summary,
+          }
+        : { title: query, author: "Recommended Reading" };
+
+      const aiRes = await draftStoryWithGemini(draftInput);
+      if (!aiRes.ok || !aiRes.content) {
+        return ctx.reply(`⚠️ ${escapeHtml(aiRes.error || "Could not generate draft.")}`, {
+          parse_mode: "HTML",
+        });
+      }
+
+      const draft = await prisma.storyPost.create({
+        data: {
+          title: draftInput.title.slice(0, 200),
+          author: draftInput.author.slice(0, 150),
+          bookId: book && !book.isCustom ? book.id : null,
+          content: aiRes.content,
+          status: "DRAFT",
+          source: "ai_draft",
+          createdByTelegramId: senderId,
+        },
+      });
+
+      const kb = new InlineKeyboard()
+        .text("Approve & Queue ✅", `story_approve:${draft.id}`)
+        .text("Discard 🗑", `story_discard:${draft.id}`);
+
+      await ctx.reply(formatStoryPostHtml(draft, { isGroup: true }), {
+        parse_mode: "HTML",
+        reply_markup: kb,
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (e: any) {
+      console.error("draft_story error:", e);
+      await ctx.reply(`❌ Error drafting story: <code>${escapeHtml(e?.message || "error")}</code>`, {
+        parse_mode: "HTML",
+      });
+    }
+  });
+
+  bot.callbackQuery(/^story_approve:([a-zA-Z0-9-]+)$/, async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      return ctx.answerCallbackQuery({ text: "Admin only.", show_alert: true });
+    }
+    const id = ctx.match[1];
+    try {
+      await prisma.storyPost.update({
+        where: { id },
+        data: { status: "APPROVED" },
+      });
+      await ctx.answerCallbackQuery({ text: "Approved & queued!" });
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      await ctx.reply("✅ Story approved and added to the group & DM rotation!");
+    } catch {
+      await ctx.answerCallbackQuery({ text: "Story not found." });
+    }
+  });
+
+  bot.callbackQuery(/^story_discard:([a-zA-Z0-9-]+)$/, async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      return ctx.answerCallbackQuery({ text: "Admin only.", show_alert: true });
+    }
+    const id = ctx.match[1];
+    try {
+      await prisma.storyPost.update({
+        where: { id },
+        data: { status: "ARCHIVED" },
+      });
+      await ctx.answerCallbackQuery({ text: "Discarded." });
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {
+      await ctx.answerCallbackQuery({ text: "Story not found." });
+    }
+  });
+
+  // /stories - Admin list of approved & draft stories
+  bot.command("stories", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    const stories = await prisma.storyPost.findMany({
+      where: { status: { in: ["APPROVED", "DRAFT"] } },
+      orderBy: { createdAt: "desc" },
+      take: 15,
+    });
+    if (stories.length === 0) {
+      return ctx.reply("No stories queued yet. Use /add_story or /draft_story to add one!");
+    }
+    const lines = stories.map(
+      (s, i) =>
+        `${i + 1}. [${escapeHtml(s.status)}] <b>${escapeHtml(s.title)}</b> — ${escapeHtml(s.author)} (posted ${s.timesPosted}×)`
+    );
+    await ctx.reply(`📚 <b>Story Queue (${stories.length})</b>\n\n` + lines.join("\n"), {
+      parse_mode: "HTML",
+    });
+  });
+
+  // /groups - Admin list of all registered Telegram groups
+  bot.command("groups", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    const groups = await prisma.communityGroup.findMany({
+      orderBy: { updatedAt: "desc" },
+      take: 30,
+    });
+    if (groups.length === 0) {
+      return ctx.reply(
+        "No community groups registered yet. Add @Read_To_changebot to any group (or run /group_enable inside an existing group)."
+      );
+    }
+    const lines = groups.map(
+      (g, i) =>
+        `${i + 1}. ${g.isActive && g.digestFrequency !== "off" ? "🟢" : "⏸"} <b>${escapeHtml(
+          g.title
+        )}</b> — <code>${escapeHtml(g.digestFrequency)}</code> (${g.digestUtcHour}:00 UTC)`
+    );
+    await ctx.reply(`👥 <b>Registered Groups (${groups.length})</b>\n\n` + lines.join("\n"), {
+      parse_mode: "HTML",
+    });
   });
 
   // /feedback - Direct User Feedback (Stores in DB & alerts founder)
