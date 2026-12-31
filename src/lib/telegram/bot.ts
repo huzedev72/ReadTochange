@@ -12,6 +12,7 @@ import {
   pickDigestBookForGroup,
   pickDigestBookForUser,
   sendBookSparkMessage,
+  sendStoryStickerFirst,
 } from "./digest";
 import { draftStoryWithGemini } from "./story_ai";
 
@@ -954,6 +955,7 @@ if (bot) {
       const story = await pickApprovedStoryForTarget("group", "preview");
       if (story) {
         await ctx.reply(`👀 <b>Next Approved Story Preview (not posted):</b>`, { parse_mode: "HTML" });
+        await sendStoryStickerFirst(bot, String(ctx.chat?.id || senderId), story);
         await ctx.reply(formatStoryPostHtml(story, { isGroup: true }), {
           parse_mode: "HTML",
           reply_markup: buildStoryReplyMarkup(story.bookId, true, appUrl),
@@ -1154,11 +1156,21 @@ if (bot) {
         .text("Approve & Queue ✅", `story_approve:${draft.id}`)
         .text("Discard 🗑", `story_discard:${draft.id}`);
 
+      // Show the auto-fetched Google Books / doodle tilted transparent sticker FIRST
+      await sendStoryStickerFirst(bot, String(ctx.chat?.id || senderId), draft);
+
       await ctx.reply(formatStoryPostHtml(draft, { isGroup: true }), {
         parse_mode: "HTML",
         reply_markup: kb,
         link_preview_options: { is_disabled: true },
       });
+
+      await ctx.reply(
+        `<i>Want a different cover? Send a photo with caption:</i>\n<code>/set_cover ${escapeHtml(
+          draft.id
+        )}</code>`,
+        { parse_mode: "HTML" }
+      );
     } catch (e: any) {
       console.error("draft_story error:", e);
       await ctx.reply(`❌ Error drafting story: <code>${escapeHtml(e?.message || "error")}</code>`, {
@@ -1225,11 +1237,131 @@ if (bot) {
     }
     const lines = stories.map(
       (s, i) =>
-        `${i + 1}. [${escapeHtml(s.status)}] <b>${escapeHtml(s.title)}</b> — ${escapeHtml(s.author)} (posted ${s.timesPosted}×)`
+        `${i + 1}. ${s.coverStickerFileId ? "🖼️" : "📘"} [${escapeHtml(s.status)}] <b>${escapeHtml(
+          s.title
+        )}</b> — ${escapeHtml(s.author)} (posted ${s.timesPosted}×)\n    ID: <code>${escapeHtml(
+          s.id
+        )}</code>`
     );
-    await ctx.reply(`📚 <b>Story Queue (${stories.length})</b>\n\n` + lines.join("\n"), {
-      parse_mode: "HTML",
-    });
+    await ctx.reply(
+      `📚 <b>Story Queue (${stories.length})</b>\n\n` +
+        lines.join("\n\n") +
+        `\n\n<i>Send a photo with caption</i> <code>/set_cover ID</code> <i>to upload a custom tilted cover sticker.</i>`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  // /set_cover - Usage hint when sent without attaching a photo
+  bot.command("set_cover", async (ctx) => {
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+    await ctx.reply(
+      `🖼 <b>Upload a Custom Cover Sticker</b>\n\n` +
+        `Send a <b>photo</b> of the book cover with the caption:\n` +
+        `<code>/set_cover</code> <i>(updates your latest story)</i>\n` +
+        `or:\n` +
+        `<code>/set_cover STORY_ID</code> <i>(copy ID from /stories)</i>\n\n` +
+        `I'll turn it into your tilted transparent ReadToChange sticker and cache it permanently!`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  // Custom cover photo uploader (triggered when admin sends a photo with caption starting with /set_cover)
+  bot.on("message:photo", async (ctx) => {
+    const caption = (ctx.message?.caption || "").trim();
+    if (!/^\/set_cover(@\w+)?(\s|$)/i.test(caption)) return;
+
+    const senderId = String(ctx.from?.id || "");
+    const adminId = getAdminTelegramId();
+    if (!adminId || senderId !== adminId) {
+      await ctx.reply("🔒 This command is reserved for the founder/admin.");
+      return;
+    }
+
+    const argId = caption.replace(/^\/set_cover(@\w+)?/i, "").trim();
+
+    try {
+      const story = argId
+        ? await prisma.storyPost.findUnique({ where: { id: argId } })
+        : await prisma.storyPost.findFirst({
+            where: { status: { in: ["DRAFT", "APPROVED"] } },
+            orderBy: { createdAt: "desc" },
+          });
+
+      if (!story) {
+        return ctx.reply(
+          argId
+            ? `⚠️ Story <code>${escapeHtml(argId)}</code> not found. Check /stories for the ID.`
+            : "⚠️ No draft or approved stories found yet. Use /draft_story or /add_story first.",
+          { parse_mode: "HTML" }
+        );
+      }
+
+      const photos = ctx.message.photo;
+      const largest = photos[photos.length - 1];
+      if (!largest?.file_id) {
+        return ctx.reply("⚠️ Could not read that photo.");
+      }
+
+      const tgToken = process.env.TELEGRAM_BOT_TOKEN;
+      if (!tgToken) {
+        return ctx.reply("⚠️ Bot token not configured.");
+      }
+
+      const fileInfo = await ctx.api.getFile(largest.file_id);
+      if (!fileInfo.file_path || (fileInfo.file_size && fileInfo.file_size > 3 * 1024 * 1024)) {
+        return ctx.reply("⚠️ Please send an image under 3 MB.");
+      }
+
+      const downloadRes = await fetch(
+        `https://api.telegram.org/file/bot${tgToken}/${fileInfo.file_path}`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (!downloadRes.ok) {
+        return ctx.reply("⚠️ Failed to download photo from Telegram.");
+      }
+      const coverBuffer = Buffer.from(await downloadRes.arrayBuffer());
+      if (coverBuffer.length < 500 || coverBuffer.length > 3 * 1024 * 1024) {
+        return ctx.reply("⚠️ Image size must be between 500 bytes and 3 MB.");
+      }
+
+      const { generateBookCoverSticker } = await import("./book_sticker");
+      const stickerBuf = await generateBookCoverSticker({
+        bookId: story.bookId || story.id,
+        title: story.title,
+        author: story.author,
+        coverBuffer,
+        bypassCache: true,
+      });
+
+      const safeName = (story.bookId || story.id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || "story";
+      const sent = await ctx.replyWithSticker(new InputFile(stickerBuf, `${safeName}.webp`));
+      const stickerFileId = sent?.sticker?.file_id;
+      if (!stickerFileId) {
+        return ctx.reply("⚠️ Sticker was created, but Telegram did not return a file_id.");
+      }
+
+      await prisma.storyPost.update({
+        where: { id: story.id },
+        data: { coverStickerFileId: stickerFileId },
+      });
+
+      await ctx.reply(
+        `✅ <b>Custom tilted cover sticker saved!</b>\n` +
+          `Story: <b>${escapeHtml(story.title)}</b> — ${escapeHtml(story.author)}\n` +
+          `<i>This sticker will now be sent FIRST whenever this story goes out.</i>`,
+        { parse_mode: "HTML" }
+      );
+    } catch (e: any) {
+      console.error("set_cover photo handler error:", e);
+      await ctx.reply(`❌ Could not process cover photo: <code>${escapeHtml(e?.message || "error")}</code>`, {
+        parse_mode: "HTML",
+      });
+    }
   });
 
   // /groups - Admin list of all registered Telegram groups

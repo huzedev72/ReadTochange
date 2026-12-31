@@ -352,6 +352,7 @@ export interface DigestStory {
   content: string;
   status: string;
   source: string;
+  coverStickerFileId: string | null;
   timesPosted: number;
   lastPostedAt: Date | null;
 }
@@ -434,6 +435,7 @@ export async function pickApprovedStoryForTarget(
       content: true,
       status: true,
       source: true,
+      coverStickerFileId: true,
       timesPosted: true,
       lastPostedAt: true,
     },
@@ -454,12 +456,69 @@ export async function pickApprovedStoryForTarget(
   return unseen.length > 0 ? unseen[0] : approved[0];
 }
 
+export async function sendStoryStickerFirst(
+  bot: Bot,
+  chatId: string,
+  story: Pick<DigestStory, "id" | "bookId" | "title" | "author" | "coverStickerFileId">
+): Promise<void> {
+  // 1. Fast path: reuse cached Telegram sticker file_id (instant, zero CPU, zero storage)
+  if (story.coverStickerFileId) {
+    try {
+      await bot.api.sendSticker(chatId, story.coverStickerFileId);
+      return;
+    } catch {
+      // Fall through to regenerate if the cached file_id ever expired/failed
+    }
+  }
+
+  // 2. Auto-fetch Google Books / Open Library cover (or stylized doodle cover fallback)
+  let coverUrl: string | null = null;
+  if (story.bookId) {
+    try {
+      const linkedBook = await prisma.book.findUnique({
+        where: { id: story.bookId },
+        select: { coverUrl: true },
+      });
+      coverUrl = linkedBook?.coverUrl || null;
+    } catch {
+      coverUrl = null;
+    }
+  }
+
+  try {
+    const { generateBookCoverSticker } = await import("./book_sticker");
+    const stickerBuf = await generateBookCoverSticker({
+      bookId: story.bookId || story.id,
+      title: story.title,
+      author: story.author,
+      coverUrl,
+    });
+    const safeName = (story.bookId || story.id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || "story";
+    const sent = await bot.api.sendSticker(chatId, new InputFile(stickerBuf, `${safeName}.webp`));
+    const fileId = sent?.sticker?.file_id;
+    if (fileId) {
+      await prisma.storyPost
+        .update({
+          where: { id: story.id },
+          data: { coverStickerFileId: fileId },
+        })
+        .catch(() => {});
+    }
+  } catch (stickerErr) {
+    console.warn("Story cover sticker skipped:", stickerErr);
+  }
+}
+
 export async function sendStoryMessage(
   bot: Bot,
   chatId: string,
   story: DigestStory,
   opts: { isGroup: boolean; appUrl: string }
 ) {
+  // 1. Tilted Transparent Book Cover Sticker FIRST
+  await sendStoryStickerFirst(bot, chatId, story);
+
+  // 2. Full Story text + ReadToChange Mini App button directly underneath
   const html = formatStoryPostHtml(story, { isGroup: opts.isGroup });
   const reply_markup = buildStoryReplyMarkup(story.bookId, opts.isGroup, opts.appUrl);
 
@@ -476,18 +535,7 @@ export async function sendBookSparkMessage(
   book: DigestBook,
   opts: { isGroup: boolean; sourceType: DigestSourceType; appUrl: string }
 ) {
-  const html = formatBookSparkHtml(book, {
-    isGroup: opts.isGroup,
-    sourceType: opts.sourceType,
-  });
-  const reply_markup = buildDigestReplyMarkup(book.id, opts.isGroup, opts.appUrl);
-
-  await bot.api.sendMessage(chatId, html, {
-    parse_mode: "HTML",
-    reply_markup,
-  });
-
-  // Optionally send the transparent book cover sticker inside the same flow (lazy-loaded to avoid native module bundling at build time)
+  // 1. Tilted Transparent Book Cover Sticker FIRST (lazy-loaded to avoid native module bundling at build time)
   try {
     const { generateBookCoverSticker } = await import("./book_sticker");
     const stickerBuf = await generateBookCoverSticker({
@@ -501,6 +549,18 @@ export async function sendBookSparkMessage(
   } catch (stickerErr) {
     console.warn("Digest sticker skipped:", stickerErr);
   }
+
+  // 2. Book Spark summary + ReadToChange Mini App button directly underneath
+  const html = formatBookSparkHtml(book, {
+    isGroup: opts.isGroup,
+    sourceType: opts.sourceType,
+  });
+  const reply_markup = buildDigestReplyMarkup(book.id, opts.isGroup, opts.appUrl);
+
+  await bot.api.sendMessage(chatId, html, {
+    parse_mode: "HTML",
+    reply_markup,
+  });
 }
 
 export interface GroupPostResult {

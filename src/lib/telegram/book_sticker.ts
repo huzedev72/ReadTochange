@@ -12,6 +12,8 @@ export interface BookStickerOptions {
   title: string;
   author?: string | null;
   coverUrl?: string | null;
+  coverBuffer?: Buffer | null;
+  bypassCache?: boolean;
 }
 
 export async function generateBookCoverSticker(opts: BookStickerOptions): Promise<Buffer> {
@@ -24,18 +26,23 @@ export async function generateBookCoverSticker(opts: BookStickerOptions): Promis
   } catch (e) {}
 
   const cacheFile = path.join(cacheDir, `${safeBookId}.webp`);
-  try {
-    if (fs.existsSync(cacheFile)) {
-      return fs.readFileSync(cacheFile);
-    }
-  } catch (e) {}
+  if (!opts.bypassCache && !opts.coverBuffer) {
+    try {
+      if (fs.existsSync(cacheFile)) {
+        return fs.readFileSync(cacheFile);
+      }
+    } catch (e) {}
+  }
 
   const width = 260;
   const height = 370;
 
-  let coverImageBuffer: Buffer | null = null;
+  let coverImageBuffer: Buffer | null =
+    opts.coverBuffer && opts.coverBuffer.length > 0 && opts.coverBuffer.length <= MAX_COVER_BYTES
+      ? opts.coverBuffer
+      : null;
 
-  if (opts.coverUrl && isSafeStickerCoverUrl(opts.coverUrl)) {
+  if (!coverImageBuffer && opts.coverUrl && isSafeStickerCoverUrl(opts.coverUrl)) {
     try {
       const res = await fetch(opts.coverUrl, {
         signal: AbortSignal.timeout(4000),

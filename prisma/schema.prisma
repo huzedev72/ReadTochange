@@ -186,6 +186,7 @@ model StoryPost {
   content             String
   status              String    @default("APPROVED") // "DRAFT" | "APPROVED" | "ARCHIVED"
   source              String    @default("manual")   // "manual" | "ai_draft"
+  coverStickerFileId  String?
   createdByTelegramId String?
   timesPosted         Int       @default(0)
   lastPostedAt        DateTime?
