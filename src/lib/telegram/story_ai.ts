@@ -12,7 +12,7 @@ export interface StoryDraftResult {
   error?: string;
 }
 
-const MAX_STORY_CHARS = 3600;
+const MAX_STORY_CHARS = 2600;
 
 async function discoverFlashModel(apiKey: string): Promise<string | null> {
   try {
@@ -102,21 +102,29 @@ export async function draftStoryWithGemini(input: StoryDraftInput): Promise<Stor
   }
 
   const prompt = [
-    `Write a vivid, warm, human storytelling post for a Telegram reading community inspired by the book "${input.title}" by ${input.author}.`,
+    `Write a crisp, airy, easy-to-read Telegram post inspired by the book "${input.title}" by ${input.author}.`,
     input.category ? `Theme/category: ${input.category}.` : "",
     input.summary ? `Context from book description: ${input.summary.slice(0, 600)}` : "",
     ``,
-    `Style & structure:`,
-    `1. Open with a memorable, grounded opening anecdote (historical, sports, science, or everyday life) that illustrates the core idea.`,
-    `2. Transition to 3-4 short, relatable everyday people facing realistic frustrations connected to the theme.`,
-    `3. Introduce the book title and author naturally (say "lessons its theme brings to mind" rather than fabricating quotes).`,
-    `4. Share 4-5 concise, practical lessons with concrete everyday examples (short paragraphs, no markdown headers or bullet symbols like ** or ##).`,
-    `5. End with a warm closing paragraph that callbacks to the opening or one of the everyday characters.`,
+    `Design it specifically for effortless phone reading — short paragraphs, generous whitespace, scannable lessons.`,
+    ``,
+    `Exact structure:`,
+    `1. Opening hook: 1–2 short paragraphs (2 short sentences each) telling a vivid, real-feeling anecdote that grabs attention.`,
+    `2. Relatable bridge: 1 short paragraph (2 sentences) connecting the story to everyday life and naming "${input.title}" by ${input.author} naturally (say "lessons its theme brings to mind" instead of fabricating quotes).`,
+    `3. Section heading on its own line: "Lessons worth keeping:"`,
+    `4. Exactly 4 numbered lessons, each separated by a blank line, in this exact style:`,
+    `   1. Short punchy heading — 1 crisp sentence with a concrete everyday example.`,
+    `   2. Short punchy heading — 1 crisp sentence with a concrete everyday example.`,
+    `   3. Short punchy heading — 1 crisp sentence with a concrete everyday example.`,
+    `   4. Short punchy heading — 1 crisp sentence with a concrete everyday example.`,
+    `5. Closing callback: 1 short warm paragraph (1–2 sentences) tying back to the opening anecdote.`,
     ``,
     `Hard rules:`,
-    `- Plain text only (paragraphs separated by a single blank line). NO markdown, NO HTML, NO asterisks, NO hashtags.`,
+    `- Put a blank line between EVERY paragraph and EVERY lesson.`,
+    `- Keep every paragraph under 35 words. NO walls of text.`,
+    `- Do NOT use markdown headers (##), HTML tags, hashtags, or asterisks.`,
     `- Do NOT include any URLs, Amazon links, Audible promos, or calls to buy anything.`,
-    `- Target length: 450-580 words (STRICTLY under ${MAX_STORY_CHARS} characters).`,
+    `- Target length: 240–330 words (STRICTLY under ${MAX_STORY_CHARS} characters).`,
   ]
     .filter(Boolean)
     .join("\n");

@@ -357,26 +357,127 @@ export interface DigestStory {
   lastPostedAt: Date | null;
 }
 
-const TELEGRAM_TEXT_SAFE_LIMIT = 4000;
+const TELEGRAM_TEXT_SAFE_LIMIT = 3950;
+
+/**
+ * Splits overly dense plain-text blocks (> 420 chars with multiple sentences)
+ * into airy, mobile-friendly 2-sentence paragraphs.
+ */
+function splitLongParagraph(para: string): string[] {
+  const trimmed = para.trim();
+  if (trimmed.length <= 360) return [trimmed];
+  // Don't split numbered lesson lines
+  if (/^\d+[.)]\s+/.test(trimmed)) return [trimmed];
+
+  const sentences = trimmed.match(/[^.!?]+[.!?]+(?:\s+|$)/g);
+  if (!sentences || sentences.length <= 2) return [trimmed];
+
+  const chunks: string[] = [];
+  let buf = "";
+  let count = 0;
+  for (const s of sentences) {
+    buf += s;
+    count++;
+    if (count >= 2 || buf.trim().length >= 240) {
+      chunks.push(buf.trim());
+      buf = "";
+      count = 0;
+    }
+  }
+  if (buf.trim()) chunks.push(buf.trim());
+  return chunks;
+}
+
+/**
+ * Converts clean plain-text story content into safe, scannable Telegram HTML:
+ * - Escapes all HTML FIRST (zero injection risk)
+ * - Supports safe **bold** markers
+ * - Auto-styles numbered lessons (1. Title — body / 1. Title. body) with bold lead-ins
+ * - Adds breathing room between every paragraph and breaks up giant walls of text
+ */
+function formatStoryBodyHtml(rawContent: string): string {
+  const normalized = rawContent
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  // First separate any tightly packed single-newline numbered items into distinct blocks
+  const spacedLines = normalized.replace(/\n(?=\d+[.)]\s+)/g, "\n\n");
+  const rawParagraphs = spacedLines
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const paragraphs: string[] = [];
+  for (const rp of rawParagraphs) {
+    // Also split internal single newlines if someone pasted lines separated by 1 enter
+    const subLines = rp.includes("\n") && rp.length > 280 ? rp.split("\n") : [rp];
+    for (const sl of subLines) {
+      paragraphs.push(...splitLongParagraph(sl));
+    }
+  }
+
+  return paragraphs
+    .map((p) => {
+      // 1. Escape HTML first so user/AI text can never inject raw tags
+      let safe = escapeHtml(p);
+
+      // 2. Convert safe **bold** spans to <b>...</b>
+      safe = safe.replace(/\*\*([^*\n]{2,120})\*\*/g, "<b>$1</b>");
+
+      // 3. Numbered lesson formatting: "1. Heading — body", "1. Heading - body", "1. Heading: body", or "1. Heading. body"
+      const numberedMatch = safe.match(
+        /^(\d+)[.)]\s+(?:<b>)?([^.\n—–:]{3,85}?)(?:<\/b>)?\s*(?:[—–:]|\s-\s|\.)\s+([\s\S]+)$/
+      );
+      if (numberedMatch) {
+        const [, num, heading, rest] = numberedMatch;
+        return `<b>${num}. ${heading.trim()}</b>\n${rest.trim()}`;
+      }
+
+      // 4. Short standalone section heading (e.g. "Five lessons worth keeping:")
+      if (safe.length <= 70 && /:$/.test(safe)) {
+        return `<b>${safe}</b>`;
+      }
+
+      // 5. Bullet lines ("- item" or "• item")
+      if (/^[-•]\s+/.test(safe)) {
+        return `• ${safe.replace(/^[-•]\s+/, "")}`;
+      }
+
+      return safe;
+    })
+    .join("\n\n");
+}
+
+function truncateSafeHtml(html: string, maxLen: number): string {
+  if (html.length <= maxLen) return html;
+  const cut = html.slice(0, maxLen - 1);
+  // Prefer ending cleanly at a paragraph break
+  const lastPara = cut.lastIndexOf("\n\n");
+  const base = lastPara > maxLen * 0.5 ? cut.slice(0, lastPara) : cut.trimEnd();
+  // Ensure we never leave an unclosed <b> or <i> tag
+  const openB = (base.match(/<b>/g) || []).length - (base.match(/<\/b>/g) || []).length;
+  const openI = (base.match(/<i>/g) || []).length - (base.match(/<\/i>/g) || []).length;
+  return base + "…" + "</i>".repeat(Math.max(0, openI)) + "</b>".repeat(Math.max(0, openB));
+}
 
 export function formatStoryPostHtml(
   story: { title: string; author: string; content: string },
   opts: { isGroup: boolean }
 ): string {
+  const divider = "━━━━━━━━━━━━";
   const header = opts.isGroup
-    ? `📚 <b>ReadToChange · Book Story</b>\n<b>${escapeHtml(story.title)}</b> — <i>${escapeHtml(story.author)}</i>`
-    : `📖 <b>Book Story</b>\n<b>${escapeHtml(story.title)}</b> — <i>${escapeHtml(story.author)}</i>`;
+    ? `📚 <b>ReadToChange · Book Story</b>\n<b>${escapeHtml(story.title)}</b> — <i>${escapeHtml(story.author)}</i>\n${divider}`
+    : `📖 <b>Book Story</b>\n<b>${escapeHtml(story.title)}</b> — <i>${escapeHtml(story.author)}</i>\n${divider}`;
   const footer = opts.isGroup
-    ? `\n\n💬 <i>Read more and track your daily reading inside ReadToChange.</i>`
-    : `\n\n<i>Tap below to explore this book inside ReadToChange.</i>`;
+    ? `\n\n${divider}\n💬 <i>Have you read this? Share one takeaway below.</i>`
+    : `\n\n${divider}\n⚡ <i>Tap below to explore this book inside ReadToChange.</i>`;
 
   const overhead = header.length + footer.length + 4;
   const maxBody = Math.max(200, TELEGRAM_TEXT_SAFE_LIMIT - overhead);
-  const escapedBody = escapeHtml(story.content.trim());
-  const body =
-    escapedBody.length <= maxBody
-      ? escapedBody
-      : escapedBody.slice(0, maxBody - 1).trimEnd() + "…";
+  const formattedBody = formatStoryBodyHtml(story.content);
+  const body = truncateSafeHtml(formattedBody, maxBody);
 
   return `${header}\n\n${body}${footer}`;
 }
